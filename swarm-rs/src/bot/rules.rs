@@ -1,0 +1,164 @@
+use crate::text::fold_vi;
+
+pub const MAP_DAO_KAME: u16 = 5;
+pub const NPC_SANTA_ID: i8 = 39;
+
+pub const STATUS_OK: &str = "ok";
+pub const STATUS_USED: &str = "used";
+pub const STATUS_INVALID: &str = "invalid";
+pub const STATUS_BAG_FULL: &str = "bag_full";
+pub const STATUS_ERROR: &str = "error";
+pub const STATUS_RETRY: &str = "retry";
+pub const STATUS_IGNORE: &str = "ignore";
+
+/// Chuyển chuỗi về chữ thường, bỏ dấu tiếng Việt & bỏ khoảng trắng (khớp 1-1 C# GiftCodeRules.FoldCompact).
+pub fn fold_compact(raw: &str) -> String {
+    fold_vi(raw).chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Tìm mục "Nhập mã quà tặng" trong menu Santa [39].
+pub fn find_gift_menu_index(options: &[String]) -> Option<usize> {
+    if options.is_empty() {
+        return None;
+    }
+    const HINTS: [&str; 4] = ["nhapmaquatang", "maquatang", "giftcode", "nhapcode"];
+    for hint in HINTS {
+        for (i, opt) in options.iter().enumerate() {
+            if fold_compact(opt).contains(hint) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Kiểm tra hộp thoại cmd=-125 có phải khung nhập Mã quà tặng không.
+pub fn is_gift_code_dialog(title: &str, field0_name: &str, field_count: usize) -> bool {
+    if field_count == 0 {
+        return false;
+    }
+    let t = fold_compact(title);
+    let f = fold_compact(field0_name);
+    t.contains("maquatang")
+        || t.contains("giftcode")
+        || t.contains("quatang")
+        || f.contains("giftcode")
+        || f.contains("maqua")
+}
+
+/// Nhận diện thông báo lỗi đăng nhập chết (sai pass / khóa acc) đồng bộ 1-1 với C# GiftCodeRules.
+pub fn is_fatal_auth_dialog(raw: &str) -> bool {
+    let f = fold_compact(raw);
+    if f.is_empty() {
+        return false;
+    }
+    f.contains("saitaikhoan")
+        || f.contains("saimatkhau")
+        || f.contains("khongchinhxac")
+        || f.contains("bikhoa")
+        || f.contains("khoataikhoan")
+        || f.contains("camchoi")
+        || f.contains("chuakichhoat")
+}
+
+/// Lọc bỏ thông báo toàn server / người chơi khác lọt vào info1 khi đang chờ phản hồi giftcode.
+pub fn is_broadcast_noise(raw: &str) -> bool {
+    let s = fold_compact(raw);
+    if s.is_empty() {
+        return true;
+    }
+    s.contains("vuanhapcode")
+        || s.contains("vuadanhquai")
+        || s.contains("bossxuat")
+        || s.contains("muongiaodich")
+        || s.contains("maymannhanduoc")
+        || s.contains("timnuocchoxinbato")
+        || s.contains("tacomotsovatpham")
+        || s.contains("cocomuonxemkhong")
+        || s.contains("chaomungbandenvoi")
+        || s.contains("[ht]")
+}
+
+/// Phân loại phản hồi server sau khi gửi cmd=-125 (SSOT 1-1 với C# GiftCodeRules.ClassifyServerReply).
+pub fn classify_server_reply(raw_text: &str, bag_delta: i32) -> &'static str {
+    let trimmed = raw_text.trim();
+    if !trimmed.is_empty() {
+        if is_broadcast_noise(trimmed) {
+            return if bag_delta > 0 { STATUS_OK } else { STATUS_IGNORE };
+        }
+        let s = fold_compact(trimmed);
+
+        if s.contains("hanhtrangday")
+            || s.contains("khongducho")
+            || s.contains("otrong")
+            || s.contains("dayhanhtrang")
+            || s.contains("dayruong")
+        {
+            return STATUS_BAG_FULL;
+        }
+
+        if s.contains("hethongdangquatai")
+            || s.contains("quatai")
+            || s.contains("vuilongthulai")
+            || s.contains("thaotacquanhanh")
+            || s.contains("choitphut")
+        {
+            return STATUS_RETRY;
+        }
+
+        if s.contains("daduocsudung")
+            || s.contains("dasudung")
+            || s.contains("khongthesudungthem")
+            || s.contains("sudungthemloainay")
+            || s.contains("danhapma")
+            || s.contains("danhanma")
+            || s.contains("danhanqua")
+            || s.contains("chisudung1lan")
+            || s.contains("chinhan1lan")
+            || s.contains("moitaikhoan")
+            || s.contains("danhanduocqua")
+        {
+            return STATUS_USED;
+        }
+
+        if s.contains("khongtontai")
+            || s.contains("khonghople")
+            || s.contains("hethan")
+            || s.contains("saima")
+            || s.contains("khongdung")
+            || s.contains("khongapdung")
+            || s.contains("khongdanhcho")
+            || s.contains("candanhhieu")
+            || s.contains("fancung")
+            || s.contains("cankichhoat")
+            || s.contains("chuakichhoat")
+            || s.contains("khongdudieukien")
+            || s.contains("chuadudieukien")
+            || s.contains("chuadusucmanh")
+            || s.contains("canhoanthanhnhiemvu")
+            || s.contains("chidanhcho")
+            || s.contains("khongthuocmaychu")
+            || s.contains("khongthesudung")
+            || s.contains("hetluot")
+            || s.contains("chuamo")
+            || s.contains("quahan")
+            || (s.contains("sai") && s.contains("ma"))
+        {
+            return STATUS_INVALID;
+        }
+
+        if s.contains("nhanduoc")
+            || s.contains("chucmung")
+            || s.contains("thanhcong")
+            || s.contains("guivaohanhtrang")
+            || s.contains("doiqua")
+        {
+            return STATUS_OK;
+        }
+    }
+
+    if bag_delta > 0 {
+        return STATUS_OK;
+    }
+    STATUS_IGNORE
+}
