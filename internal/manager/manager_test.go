@@ -231,3 +231,32 @@ func TestCompletedSwarmStopDoesNotDoubleCountFailRound(t *testing.T) {
 		t.Fatalf("expected batchFailRounds=1 after Completed stop, got %d", rounds)
 	}
 }
+
+func TestFatalErrorBlocksBatchRelaunchAndPersistsNote(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	acc, _ := st.UpsertAccount(model.Account{Username: "bad_user", Password: "bad", Server: "sv7", Enabled: true})
+	mgr := New(st, t.TempDir(), nil)
+	mgr.mu.Lock()
+	mgr.desiredRun[acc.ID] = true
+	mgr.runtimes[acc.ID] = &model.AccountRuntime{AccountID: acc.ID, Running: true}
+	mgr.mu.Unlock()
+
+	mgr.onEvent(acc.ID, socket.EventPayload{
+		Kind:    "fatal_error",
+		Message: "Thông tin tài khoản hoặc mật khẩu không chính xác [4]",
+	})
+
+	mgr.mu.RLock()
+	rounds := mgr.batchFailRounds[acc.ID]
+	mgr.mu.RUnlock()
+	if rounds < maxBatchFailRounds {
+		t.Fatalf("fatal_error must block batch relaunch (rounds >= %d), got %d", maxBatchFailRounds, rounds)
+	}
+	saved, ok := st.GetAccountWithPassword(acc.ID)
+	if !ok || saved.LastStatusNote == "" {
+		t.Fatalf("fatal_error must persist LastStatusNote on account, got %q", saved.LastStatusNote)
+	}
+}

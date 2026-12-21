@@ -114,7 +114,12 @@ namespace Mod.Core
             if (ModConfig.Paused || PendingCount == 0) return;
             bool active = GameScr.instance != null && GameScr.instance.mobCapcha != null;
             int gap = ModConfig.GetExtraInt("captchaCharDelayMs", DefaultCharIntervalMs);
-            StepDrain(nowMs, active, ch => Service.gI().mobCapcha(ch), gap);
+            StepDrain(nowMs, active, ch =>
+            {
+                if (GameScr.instance != null && !string.IsNullOrEmpty(GameScr.instance.keyInput) && GameScr.instance.keyInput.Length >= 2)
+                    GameScr.instance.keyInput = GameScr.instance.keyInput.Substring(1) + char.ToUpperInvariant(ch);
+                Service.gI().mobCapcha(ch);
+            }, gap);
         }
     }
 }

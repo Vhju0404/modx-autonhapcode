@@ -13,6 +13,7 @@ use crate::world::shared::SharedWorld;
 use crate::world::xmap::{teleport_to, Navigator};
 
 const MAX_CAPTCHA_RECOVERY_RETRIES: u8 = 3;
+pub const CAPTCHA_MAX_STUCK_MS: i64 = 35_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GiftState {
@@ -61,6 +62,7 @@ pub struct BotFsm {
     pub status_text: String,
     pub paused: bool,
     pub target_reached: bool,
+    pub force_reconnect_reason: Option<String>,
     pub outbound: Vec<OutboundMsg>,
 
     queue: Vec<String>,
@@ -108,6 +110,7 @@ impl BotFsm {
             status_text: "Đang kết nối vào game...".into(),
             paused: false,
             target_reached: false,
+            force_reconnect_reason: None,
             outbound: Vec::new(),
             queue: Vec::new(),
             handled: HashSet::new(),
@@ -308,6 +311,17 @@ impl BotFsm {
         if let Some(cap) = st.captcha.as_ref() {
             if self.captcha_active_since_ms == 0 {
                 self.captcha_active_since_ms = now_ms;
+            }
+            if now_ms - self.captcha_active_since_ms >= CAPTCHA_MAX_STUCK_MS {
+                self.captcha_active_since_ms = 0;
+                self.captcha_clear_hold_until_ms = 0;
+                self.captcha_interrupted_santa = false;
+                self.captcha_answer_queue.clear();
+                let msg = "Captcha kẹt quá 35s — tự kết nối lại lấy ảnh mới".to_string();
+                self.fsm_state = "Reconnect".into();
+                self.status_text = msg.clone();
+                self.force_reconnect_reason = Some(msg);
+                return;
             }
             if matches!(
                 self.state,

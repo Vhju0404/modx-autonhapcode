@@ -89,7 +89,9 @@ namespace Mod.GiftCode
                 && GiftCodeEngine.ShouldPauseForCaptcha(false, 2300, ref capSince, ref capHold);
             bool resumeAfterHold = !GiftCodeEngine.ShouldPauseForCaptcha(false, 2450, ref capSince, ref capHold)
                 && capHold == 0;
-            check("GiftCode: Tam khoa FSM khi giai Captcha + on dinh 450ms", pauseOn && pauseHold && resumeAfterHold);
+            bool stuckWatchdog = !GiftCodeEngine.IsCaptchaStuck(1000, 35999)
+                && GiftCodeEngine.IsCaptchaStuck(1000, 36000);
+            check("GiftCode: Tam khoa FSM khi giai Captcha + on dinh 450ms + relog 35s", pauseOn && pauseHold && resumeAfterHold && stuckWatchdog);
         }
     }
 }

@@ -564,3 +564,34 @@ fn dst_captcha_pauses_wait_reply_and_resubmits_without_timeout() {
         OutboundMsg::CodeResult { code, status, .. } if code == "baohiem200" && status == STATUS_OK
     )));
 }
+
+#[test]
+fn dst_captcha_stuck_35s_triggers_reconnect() {
+    let world = dummy_world();
+    let graph = MapGraph::nro_default();
+    let mut st = SessionState::default();
+    st.phase = ScreenPhase::InWorld;
+    st.char_id = 101;
+    st.char_name = "TestHero".into();
+    st.map_id = MAP_DAO_KAME;
+    st.hp = 1000;
+    st.hp_max = 1000;
+    st.captcha_seq = 1;
+    st.captcha = Some(crate::state::CaptchaState {
+        seq: 1,
+        png_bytes: vec![0x89, b'P', b'N', b'G'],
+        challenge: "13579".into(),
+    });
+
+    let mut profile = GiftProfile::default();
+    profile.pending_codes = vec!["baohiem200".into()];
+    let mut fsm = BotFsm::new(profile);
+    let mut pkts = Vec::new();
+
+    fsm.tick(&mut st, &world, &graph, 1000, &mut pkts);
+    assert!(fsm.force_reconnect_reason.is_none());
+    fsm.tick(&mut st, &world, &graph, 35_500, &mut pkts);
+    assert!(fsm.force_reconnect_reason.is_none());
+    fsm.tick(&mut st, &world, &graph, 36_000, &mut pkts);
+    assert!(fsm.force_reconnect_reason.is_some());
+}

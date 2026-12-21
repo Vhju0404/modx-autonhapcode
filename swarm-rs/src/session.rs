@@ -237,6 +237,14 @@ pub async fn run_gift_session(
                 fsm.tick(&mut st, &world, &graph, now_ms, &mut out_pkts);
             }
 
+            if let Some(reconn) = fsm.force_reconnect_reason.take() {
+                if let Some(h) = hub.as_ref() {
+                    h.send_event("stuck", &reconn);
+                    h.send_telemetry(&st, &fsm);
+                }
+                break;
+            }
+
             if !out_pkts.is_empty() && conn.send_all(&out_pkts).await.is_err() {
                 break;
             }

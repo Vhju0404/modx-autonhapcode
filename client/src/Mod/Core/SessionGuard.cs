@@ -215,8 +215,23 @@ namespace Mod.Core
         public void ForceRelog(string reason = "relog")
         {
             long now = Environment.TickCount64;
-            try { Session_ME.gI().close(); } catch { }
-            try { Session_ME2.gI().close(); } catch { }
+            try
+            {
+                if (GameCanvas.instance != null && GameCanvas.currentScreen != GameCanvas.serverScreen)
+                {
+                    GameCanvas.instance.doResetToLoginScr(GameCanvas.serverScreen);
+                }
+                else
+                {
+                    Session_ME.gI().close();
+                    Session_ME2.gI().close();
+                }
+            }
+            catch
+            {
+                try { Session_ME.gI().close(); } catch { }
+                try { Session_ME2.gI().close(); } catch { }
+            }
             if (IsAutomated)
                 Transition(SessionPhase.Cooldown, now, 3000, reason);
         }

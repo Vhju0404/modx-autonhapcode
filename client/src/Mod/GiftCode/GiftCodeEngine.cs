@@ -26,6 +26,7 @@ namespace Mod.GiftCode
         private const string LeaseName = "GiftCode";
         private const int MaxCaptchaRecoveryRetries = 3;
         public const long CaptchaSettleHoldMs = 450L;
+        public const long CaptchaMaxStuckMs = 35000L;
 
         private readonly GiftCodeConfig _cfg;
         private readonly GiftCodeBridge _bridge;
@@ -149,6 +150,9 @@ namespace Mod.GiftCode
                 Transition(GiftState.WaitWorld, Environment.TickCount64, "Mất kết nối — chờ vào lại");
         }
 
+        public static bool IsCaptchaStuck(long activeSinceMs, long nowMs)
+            => activeSinceMs > 0 && nowMs - activeSinceMs >= CaptchaMaxStuckMs;
+
         public static bool ShouldKeepTicking(bool inGame, bool onClientInput) => inGame || onClientInput;
 
         /// <summary>
@@ -239,6 +243,18 @@ namespace Mod.GiftCode
             }
             if (ShouldPauseForCaptcha(hasCaptcha, nowMs, ref _captchaActiveSinceMs, ref _captchaClearHoldUntilMs))
             {
+                if (hasCaptcha && IsCaptchaStuck(_captchaActiveSinceMs, nowMs))
+                {
+                    _captchaActiveSinceMs = 0;
+                    _captchaClearHoldUntilMs = 0;
+                    _captchaInterruptedSanta = false;
+                    CaptchaSender.Instance.Clear();
+                    ControlLease.Release(LeaseName);
+                    StatusText = "Captcha kẹt quá 35s — tự kết nối lại...";
+                    ModHost.HudStatus = StatusText;
+                    SessionGuard.Instance.ForceRelog("captcha-stuck-35s");
+                    return;
+                }
                 if (_state == GiftState.WaitServerReply)
                     _submittedAtMs = nowMs;
                 StatusText = hasCaptcha ? "Đang giải Captcha — tạm khóa nhập mã..." : "Captcha đã giải — chờ ổn định...";

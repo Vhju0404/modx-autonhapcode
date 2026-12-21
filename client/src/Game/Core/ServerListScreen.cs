@@ -255,7 +255,7 @@ public class ServerListScreen : mScreen, IActionListener
 					}
 					break;
 				}
-				cmd[0].caption = mResources.playAcc + ": " + text;
+				cmd[0].caption = mResources.playAcc + ": " + (ModKit.EcoRender.MaskCredentials ? "***" : text);
 				if (cmd[0].caption.Length > 23)
 				{
 					cmd[0].caption = cmd[0].caption.Substring(0, 23);
@@ -447,7 +447,17 @@ public class ServerListScreen : mScreen, IActionListener
 				}
 				for (int i = 0; i < num4; i++)
 				{
-					cmd[i].paint(g);
+					if (i == 0 && ModKit.EcoRender.MaskCredentials && cmd[0] != null && cmd[0].caption != null && cmd[0].caption.StartsWith(mResources.playAcc + ":"))
+					{
+						string origCaption = cmd[0].caption;
+						cmd[0].caption = mResources.playAcc + ": ***";
+						cmd[0].paint(g);
+						cmd[0].caption = origCaption;
+					}
+					else
+					{
+						cmd[i].paint(g);
+					}
 				}
 				g.setClip(0, 0, GameCanvas.w, GameCanvas.h);
 				if (mGraphics.zoomLevel == 1)

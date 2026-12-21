@@ -16,6 +16,12 @@ namespace Mod.GiftCode
         private GiftCodeBridge _bridge;
         private GiftCodeEngine _engine;
         private int _captchaSeq;
+        private byte[] _lastCaptchaPng;
+        private string _lastCaptchaHint = "";
+        private long _captchaSentAtMs;
+        private int _captchaRetries;
+        private const int MaxCaptchaRetries = 3;
+        private const long CaptchaRetryIntervalMs = 7000L;
 
         public override string Name => "GiftCodePlugin";
 
@@ -37,6 +43,7 @@ namespace Mod.GiftCode
             if (_bridge == null || _engine == null) return;
 
             _bridge.DrainCommands(HandleIpcCommand);
+            TickCaptchaRetry(nowMs);
             _engine.Tick(nowMs);
             _bridge.MaybeSendTelemetry(
                 nowMs,
@@ -109,16 +116,54 @@ namespace Mod.GiftCode
             }
         }
 
+        private void TickCaptchaRetry(long nowMs)
+        {
+            if (_lastCaptchaPng == null || _lastCaptchaPng.Length == 0) return;
+            bool active = GameScr.instance != null && GameScr.instance.mobCapcha != null;
+            if (!active)
+            {
+                ClearCaptchaCache();
+                return;
+            }
+            if (CaptchaSender.Instance.PendingCount > 0) return;
+            if (_captchaRetries >= MaxCaptchaRetries) return;
+            if (_captchaSentAtMs > 0 && nowMs - _captchaSentAtMs < CaptchaRetryIntervalMs) return;
+
+            _captchaRetries++;
+            _captchaSentAtMs = nowMs;
+            _bridge?.SendCaptcha($"cap_{_captchaSeq}_{_captchaRetries}", _lastCaptchaPng, _lastCaptchaHint);
+        }
+
+        private void ClearCaptchaCache()
+        {
+            _lastCaptchaPng = null;
+            _lastCaptchaHint = "";
+            _captchaSentAtMs = 0;
+            _captchaRetries = 0;
+        }
+
         public override void OnCaptchaImage(byte[] pngBytes, string challenge)
         {
             _captchaSeq++;
-            _bridge?.SendCaptcha("cap_" + _captchaSeq, pngBytes, challenge);
+            _lastCaptchaPng = pngBytes;
+            _lastCaptchaHint = challenge ?? "";
+            _captchaRetries = 0;
+            _captchaSentAtMs = Environment.TickCount64;
+            _bridge?.SendCaptcha($"cap_{_captchaSeq}_0", pngBytes, _lastCaptchaHint);
+        }
+
+        public override void OnCaptchaExploded()
+        {
+            ClearCaptchaCache();
         }
 
         public override void OnDisconnected(bool isMainSession)
         {
             if (isMainSession)
+            {
+                ClearCaptchaCache();
                 _engine?.OnDisconnected();
+            }
         }
 
         public override void OnShutdown()

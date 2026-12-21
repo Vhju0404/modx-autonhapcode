@@ -191,6 +191,10 @@ func (m *Manager) onEvent(accountID string, e socket.EventPayload) {
 
 	switch e.Kind {
 	case "fatal_error":
+		m.mu.Lock()
+		m.batchFailRounds[accountID] = maxBatchFailRounds
+		m.mu.Unlock()
+		m.store.SetAccountStatusNote(accountID, "Lỗi đăng nhập: "+e.Message)
 		m.addLog("err", accountID, acc.Username, "Lỗi dừng acc: "+e.Message)
 		go m.StopAccount(accountID, "Lỗi: "+e.Message)
 	case "stuck", "server_maintenance":
@@ -232,7 +236,10 @@ func (m *Manager) onSwarmSessionStopped(accountID, reason string) {
 		}
 	}
 	completedCleanly := strings.HasPrefix(strings.TrimSpace(reason), "Completed(")
-	if wasDesired && !completedCleanly {
+	fatalAuth := strings.HasPrefix(strings.TrimSpace(reason), "FatalAuth(")
+	if fatalAuth {
+		m.batchFailRounds[accountID] = maxBatchFailRounds
+	} else if wasDesired && !completedCleanly {
 		m.batchFailRounds[accountID]++
 		cd := model.NowMs() + 15_000
 		if cd > m.batchCooldownUntil[accountID] {
@@ -240,6 +247,9 @@ func (m *Manager) onSwarmSessionStopped(accountID, reason string) {
 		}
 	}
 	m.mu.Unlock()
+	if fatalAuth && strings.TrimSpace(reason) != "" {
+		m.store.SetAccountStatusNote(accountID, "Lỗi đăng nhập: "+reason)
+	}
 	if wasDesired && strings.TrimSpace(reason) != "" {
 		acc, _ := m.store.GetAccountWithPassword(accountID)
 		m.addLog("warn", accountID, acc.Username, "Phiên ẩn dừng: "+reason)

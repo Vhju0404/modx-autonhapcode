@@ -213,6 +213,20 @@ func (s *Store) RecordCodeResult(accountID string, charID int, charName, code, s
 	return model.Account{}, false
 }
 
+// SetAccountStatusNote lưu ghi chú lỗi/trạng thái gần nhất cho tài khoản (vd sai mật khẩu / khóa acc).
+func (s *Store) SetAccountStatusNote(accountID, note string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.Accounts {
+		if s.Accounts[i].ID == accountID {
+			s.Accounts[i].LastStatusNote = strings.TrimSpace(note)
+			s.Accounts[i].LastRunAt = model.NowMs()
+			_ = s.saveAccountsLocked()
+			return
+		}
+	}
+}
+
 // MarkAccountDone cập nhật trạng thái hoàn tất chu kỳ nhập mã cho acc.
 func (s *Store) MarkAccountDone(accountID string, charID int, charName string, bagFull bool, bagFree int, note string) {
 	s.mu.Lock()
