@@ -111,42 +111,7 @@ func (a *App) BuildHandler() http.Handler {
 			writeErr(w, 400, "JSON không hợp lệ")
 			return
 		}
-		started := 0
-		var lastErr string
-		if len(req.IDs) == 1 {
-			if err := a.mgr.StartAccount(req.IDs[0], req.Headless); err != nil {
-				lastErr = err.Error()
-			} else {
-				started = 1
-			}
-		} else if len(req.IDs) > 1 {
-			// Mở acc đầu ngay để kiểm tra lỗi tức thì, các acc kế giãn theo StaggerMs chống sốc IP
-			firstIdx := -1
-			for idx, id := range req.IDs {
-				if err := a.mgr.StartAccount(id, req.Headless); err != nil {
-					lastErr = err.Error()
-				} else {
-					started++
-					firstIdx = idx
-					break
-				}
-			}
-			if firstIdx >= 0 && firstIdx+1 < len(req.IDs) {
-				rest := append([]string(nil), req.IDs[firstIdx+1:]...)
-				stagger := a.store.GetSettings().StaggerMs
-				if stagger < 800 {
-					stagger = 800
-				}
-				hl := req.Headless
-				go func() {
-					for _, id := range rest {
-						time.Sleep(time.Duration(stagger) * time.Millisecond)
-						_ = a.mgr.StartAccount(id, hl)
-					}
-				}()
-				started += len(rest)
-			}
-		}
+		started, lastErr := a.mgr.StartAccountsStaggered(req.IDs, req.Headless)
 		if started == 0 && lastErr != "" {
 			writeErr(w, 400, lastErr)
 			return

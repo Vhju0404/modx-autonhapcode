@@ -32,6 +32,8 @@ enum DaemonOp {
         #[serde(default)]
         pending_codes: Vec<String>,
         #[serde(default)]
+        open_monthly_box_only: bool,
+        #[serde(default)]
         settings: GiftSettings,
     },
     #[serde(rename = "stop")]
@@ -95,6 +97,7 @@ pub async fn run_daemon(world: Arc<SharedWorld>, graph: Arc<MapGraph>) {
                 proxy,
                 hub_port,
                 pending_codes,
+                open_monthly_box_only,
                 settings,
             } => {
                 if let Some(prev) = active.lock().await.remove(&account_id) {
@@ -122,7 +125,7 @@ pub async fn run_daemon(world: Arc<SharedWorld>, graph: Arc<MapGraph>) {
                 } else {
                     base_proxy.masked_label()
                 };
-                let profile = GiftProfile { server, pending_codes, settings };
+                let profile = GiftProfile { server, pending_codes, open_monthly_box_only, settings };
                 let cfg = SessionConfig {
                     account_id: account_id.clone(),
                     cred: AccountCred { username, password },

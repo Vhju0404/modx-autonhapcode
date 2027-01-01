@@ -92,6 +92,69 @@ namespace Mod.GiftCode
             bool stuckWatchdog = !GiftCodeEngine.IsCaptchaStuck(1000, 35999)
                 && GiftCodeEngine.IsCaptchaStuck(1000, 36000);
             check("GiftCode: Tam khoa FSM khi giai Captcha + on dinh 450ms + relog 35s", pauseOn && pauseHold && resumeAfterHold && stuckWatchdog);
+
+            // 10. Phan loai server dang kiem tra code + cho mot lat nua + nap it nhat 10 ngoc (1-1 Rust)
+            string chkWait = GiftCodeRules.ClassifyServerReply("Đang kiểm tra code, vui lòng chờ khoảng 23 giây. Nếu thoát game, quà sẽ được gửi khi bạn đăng nhập lại.", 0);
+            string retryWait = GiftCodeRules.ClassifyServerReply("Vui lòng chờ một lát nữa", 0);
+            string needTopup = GiftCodeRules.ClassifyServerReply("Nạp ít nhất 10 ngọc. Chi tiết xem tại diễn đàn hoặc fanpage", 0);
+            string outOfQuota = GiftCodeRules.ClassifyServerReply("Đã hết số lượng quà tặng của Gift Code này. [1]", 0);
+            int parsedSec = GiftCodeRules.ExtractWaitSeconds("Đang kiểm tra code, vui lòng chờ khoảng 23 giây.");
+            check("GiftCode: Phan loai STATUS_CHECKING (23s) + cho mot lat nua (RETRY) + nap 10 ngoc / het so luong (INVALID)",
+                chkWait == GiftCodeRules.StatusChecking && parsedSec == 23
+                && retryWait == GiftCodeRules.StatusRetry && needTopup == GiftCodeRules.StatusInvalid
+                && outOfQuota == GiftCodeRules.StatusInvalid);
+
+            // 11. AutoDropFilter & AutoDropManager (chuan Mod PC: bao ve SKH, sao, chi so phu, do Than, vat pham thiet yeu + 2 buoc -43)
+            var tplAo = new ItemTemplate(0, 0, 0, "Áo vải 3 lỗ", "", 0, 0, 0, 0, false);
+            var tplGiay = new ItemTemplate(21, 3, 0, "Giày vải thô", "", 0, 0, 0, 0, false);
+            var tplTrash = new ItemTemplate(225, 27, 3, "Mảnh đá vụn", "", 0, 0, 0, 0, false);
+            var tplGold = new ItemTemplate(457, 27, 3, "Thỏi vàng", "", 0, 0, 0, 0, false);
+            var tplGod = new ItemTemplate(555, 0, 0, "Áo thần linh", "", 0, 0, 0, 0, false);
+            var optGiap = new ItemOption { optionTemplate = new ItemOptionTemplate { id = 47, name = "Giáp +#", type = 0 }, param = 5 };
+            var optKi = new ItemOption { optionTemplate = new ItemOptionTemplate { id = 7, name = "KI +#", type = 0 }, param = 20 };
+            var optHpBonus = new ItemOption { optionTemplate = new ItemOptionTemplate { id = 6, name = "HP +#", type = 0 }, param = 100 };
+            var optSkh = new ItemOption { optionTemplate = new ItemOptionTemplate { id = 127, name = "Set Thên Xin Hăng", type = 9 }, param = 0 };
+            var optStar2 = new ItemOption { optionTemplate = new ItemOptionTemplate { id = 107, name = "# sao pha lê", type = 0 }, param = 2 };
+            var optNoTrade = new ItemOption { optionTemplate = new ItemOptionTemplate { id = 30, name = "Không thể giao dịch", type = 0 }, param = 0 };
+
+            var plainAo = new Item { template = tplAo, quantity = 1, itemOption = new[] { optGiap } };
+            var bonusGiay = new Item { template = tplGiay, quantity = 1, itemOption = new[] { optKi, optHpBonus } };
+            var skhAo = new Item { template = tplAo, quantity = 1, itemOption = new[] { optGiap, optSkh } };
+            var star2Ao = new Item { template = tplAo, quantity = 1, itemOption = new[] { optGiap, optStar2 } };
+            var goldBar = new Item { template = tplGold, quantity = 5 };
+            var godAo = new Item { template = tplGod, quantity = 1, itemOption = new[] { optGiap } };
+            var trashNoTrade = new Item { template = tplTrash, quantity = 3, itemOption = new[] { optNoTrade } };
+
+            bool filterOk = AutoDropFilter.CanSafeDropByRule(plainAo, 0)
+                && !AutoDropFilter.CanSafeDropByRule(bonusGiay, 0)
+                && !AutoDropFilter.CanSafeDropByRule(skhAo, 8)
+                && !AutoDropFilter.CanSafeDropByRule(star2Ao, 0)
+                && AutoDropFilter.CanSafeDropByRule(star2Ao, 3)
+                && !AutoDropFilter.CanSafeDropByRule(star2Ao, 2)
+                && !AutoDropFilter.CanSafeDropByRule(goldBar, 0)
+                && !AutoDropFilter.CanSafeDropByRule(godAo, 8)
+                && AutoDropFilter.CanSafeDropByRule(trashNoTrade, 0);
+
+            var dropMgr = new AutoDropManager();
+            dropMgr.ApplyConfig(true, "225, 0:3");
+            var bag = new Item[20];
+            bag[3] = trashNoTrade;
+            var sent = new List<string>();
+            dropMgr.Tick(bag, 5000, (t, w, idx, tpl) => sent.Add($"{t}:{w}:{idx}:{tpl}"));
+            bool step1Ok = sent.Count == 1 && sent[0] == "1:1:3:-1" && dropMgr.IsWaitingConfirm;
+            bool intercepted = dropMgr.TryHandleDropConfirm(0, 1, 3, 5100);
+            dropMgr.Tick(bag, 5300, (t, w, idx, tpl) => sent.Add($"{t}:{w}:{idx}:{tpl}"));
+            bool holdOk = sent.Count == 1;
+            string dropLog = dropMgr.Tick(bag, 5600, (t, w, idx, tpl) => sent.Add($"{t}:{w}:{idx}:{tpl}"));
+            bool step2Ok = !string.IsNullOrEmpty(dropLog) && sent.Count == 2 && sent[1] == "3:1:3:-1";
+
+            var dropCfg = new GiftCodeConfig();
+            using (var docD = System.Text.Json.JsonDocument.Parse("{\"settings\":{\"drop_item_enabled\":true,\"drop_item_ids\":\"225, 0:3\"}}"))
+                dropCfg.ApplyJsonElement(docD.RootElement);
+            bool cfgDropOk = dropCfg.DropItemEnabled && dropCfg.DropItemIds == "225, 0:3";
+
+            check("GiftCode: AutoDrop bao ve SKH/Sao/ChiSoPhu/ThoiVang + 2-buoc cmd=-43 + config",
+                filterOk && step1Ok && intercepted && holdOk && step2Ok && cfgDropOk);
         }
     }
 }

@@ -18,7 +18,8 @@ const (
 	captchaMinGapNewImg  = 350 * time.Millisecond
 )
 
-var solveCaptchaFn = captcha.SolveBase64
+var solveCaptchaFn func(ctx context.Context, rawURL, apiKey, pngBase64 string) (string, int64, error)
+var solveCaptchaMetaFn = captcha.SolveBase64WithMeta
 
 type captchaGateState struct {
 	mu          sync.Mutex
@@ -58,6 +59,7 @@ func (m *Manager) handleCaptcha(accountID string, req socket.CaptchaPayload) {
 	if !cfg.CaptchaAutoSolve {
 		return
 	}
+	m.onNewCaptchaImageForFeedback(accountID, req.ImageB64)
 
 	apiKey := strings.TrimSpace(cfg.CaptchaAPIKey)
 	apiURL := captcha.EffectiveURL(cfg.CaptchaURL)
@@ -131,7 +133,16 @@ func (m *Manager) runCaptchaWorker(accountID, uname, apiURL, apiKey string, firs
 		}
 
 		ctx, cancel := context.WithTimeout(m.ctx, 16*time.Second)
-		ans, ms, err := solveCaptchaFn(ctx, apiURL, apiKey, req.ImageB64)
+		var ans string
+		var ms int64
+		var sampleID string
+		var err error
+		if solveCaptchaFn != nil {
+			ans, ms, err = solveCaptchaFn(ctx, apiURL, apiKey, req.ImageB64)
+		} else {
+			res, rerr := solveCaptchaMetaFn(ctx, apiURL, apiKey, req.ImageB64)
+			ans, ms, sampleID, err = res.Answer, res.LatencyMs, res.SampleID, rerr
+		}
 		cancel()
 
 		m.captchaGate.mu.Lock()
@@ -153,6 +164,7 @@ func (m *Manager) runCaptchaWorker(accountID, uname, apiURL, apiKey string, firs
 				Data: map[string]string{"request_id": req.RequestID, "error": err.Error()},
 			})
 		} else if !hasPending {
+			m.recordCaptchaSolved(accountID, sampleID, ans, req.ImageB64, apiURL, apiKey)
 			m.addLog("ok", accountID, uname, fmt.Sprintf("Đã giải Captcha: %s (%dms)", ans, ms))
 			_ = m.hub.Send(accountID, socket.ServerCmd{
 				Cmd:  "captcha_answer",

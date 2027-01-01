@@ -225,16 +225,18 @@ func DialTarget(ctx context.Context, p model.ProxyItem, targetHost string, targe
 	if timeout <= 0 {
 		timeout = 8 * time.Second
 	}
-	dialer := net.Dialer{Timeout: timeout}
+	dialer := net.Dialer{Timeout: timeout, KeepAlive: 15 * time.Second}
 	addr := net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
 	_ = conn.SetDeadline(time.Now().Add(timeout))
+	dialTarget := ResolveTargetForProxy(targetHost)
 
 	if strings.ToLower(p.Type) == "socks5" {
-		if err := handshakeSOCKS5(conn, p, targetHost, targetPort); err != nil {
+		if err := handshakeSOCKS5(conn, p, dialTarget, targetPort); err != nil {
+			InvalidateDNS(targetHost)
 			_ = conn.Close()
 			return nil, err
 		}
@@ -242,7 +244,8 @@ func DialTarget(ctx context.Context, p model.ProxyItem, targetHost string, targe
 		return conn, nil
 	}
 
-	if err := handshakeHTTPConnect(conn, p, targetHost, targetPort); err != nil {
+	if err := handshakeHTTPConnect(conn, p, dialTarget, targetPort); err != nil {
+		InvalidateDNS(targetHost)
 		_ = conn.Close()
 		return nil, err
 	}
@@ -343,13 +346,21 @@ func handshakeSOCKS5(conn net.Conn, p model.ProxyItem, targetHost string, target
 		return fmt.Errorf("SOCKS5 method bị từ chối: 0x%02x", resp[1])
 	}
 
-	if len(targetHost) > 255 {
-		return errors.New("domain quá dài")
+	var req []byte
+	if ip4 := net.ParseIP(targetHost).To4(); ip4 != nil {
+		req = make([]byte, 0, 10)
+		req = append(req, 0x05, 0x01, 0x00, 0x01)
+		req = append(req, ip4...)
+		req = append(req, byte(targetPort>>8), byte(targetPort&0xFF))
+	} else {
+		if len(targetHost) > 255 {
+			return errors.New("domain quá dài")
+		}
+		req = make([]byte, 0, 7+len(targetHost))
+		req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(targetHost)))
+		req = append(req, []byte(targetHost)...)
+		req = append(req, byte(targetPort>>8), byte(targetPort&0xFF))
 	}
-	req := make([]byte, 0, 7+len(targetHost))
-	req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(targetHost)))
-	req = append(req, []byte(targetHost)...)
-	req = append(req, byte(targetPort>>8), byte(targetPort&0xFF))
 	if _, err := conn.Write(req); err != nil {
 		return err
 	}

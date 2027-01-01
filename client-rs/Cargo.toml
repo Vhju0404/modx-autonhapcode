@@ -1,0 +1,20 @@
+[package]
+name = "nro-client"
+version = "1.1.0"
+edition = "2021"
+
+[[bin]]
+name = "nro-client"
+path = "src/main.rs"
+
+[dependencies]
+# Pinned for rustc 1.77.2 (Windows Server 2012 R2 -> Win 11 pure msvcrt.dll, zero ProcessPrng)
+cs-rt = { path = "../../Client-Game nro/nro-client-rs/crates/cs-rt" }
+nro-game = { path = "../../Client-Game nro/nro-client-rs/crates/nro-game" }
+nro-engine = { path = "../../Client-Game nro/nro-client-rs/crates/nro-engine" }
+nro-modkit = { path = "../../Client-Game nro/nro-client-rs/crates/nro-modkit" }
+nro-render = { path = "../../Client-Game nro/nro-client-rs/crates/nro-render" }
+nro-state = { path = "../../Client-Game nro/nro-client-rs/crates/nro-state" }
+nro-swarm = { path = "../swarm-rs" }
+serde = { version = "=1.0.204", features = ["derive"] }
+serde_json = "=1.0.120"

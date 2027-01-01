@@ -1,9 +1,13 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
+use crate::bot::captcha::{CaptchaController, CaptchaTickOutcome, MAX_CAPTCHA_RECOVERY_RETRIES};
+use crate::bot::drop::AutoDropManager;
+use crate::bot::monthly_box::MonthlyBoxOpener;
 use crate::bot::profile::GiftProfile;
 use crate::bot::rules::{
-    classify_server_reply, find_gift_menu_index, is_broadcast_noise, MAP_DAO_KAME, NPC_SANTA_ID,
-    STATUS_BAG_FULL, STATUS_ERROR, STATUS_IGNORE, STATUS_OK, STATUS_USED,
+    classify_server_reply, compute_retry_backoff_ms, extract_wait_seconds, find_gift_menu_index,
+    is_broadcast_noise, MAP_DAO_KAME, NPC_SANTA_ID, STATUS_BAG_FULL, STATUS_CHECKING,
+    STATUS_ERROR, STATUS_IGNORE, STATUS_OK, STATUS_RETRY, STATUS_USED,
 };
 use crate::proto::codec::Packet;
 use crate::proto::tx;
@@ -12,14 +16,17 @@ use crate::world::graph::MapGraph;
 use crate::world::shared::SharedWorld;
 use crate::world::xmap::{teleport_to, Navigator};
 
-const MAX_CAPTCHA_RECOVERY_RETRIES: u8 = 3;
-pub const CAPTCHA_MAX_STUCK_MS: i64 = 35_000;
+const MAX_BAG_CLEAN_RETRIES: u8 = 3;
+const MAX_CLEAN_BAG_MS: i64 = 48_000;
+const PRE_CLEAN_FREE_SLOT_THRESHOLD: i32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GiftState {
     WaitWorld,
     Revive,
+    OpenMonthlyBox,
     NavigateDaoKame,
+    CleanBag,
     MoveToSanta,
     OpenSantaMenu,
     WaitClientInput,
@@ -45,6 +52,16 @@ pub enum OutboundMsg {
         message: String,
         bag_delta: i32,
     },
+    MonthlyBoxResult {
+        opened: i32,
+        green_gain: i32,
+        pink_gain: i32,
+        gems_green: i32,
+        gems_pink: i32,
+        remaining: i32,
+        unlocked_fan_cung: bool,
+        message: String,
+    },
     AccountDone {
         ok_count: i32,
         used_count: i32,
@@ -60,6 +77,7 @@ pub struct BotFsm {
     pub state: GiftState,
     pub fsm_state: String,
     pub status_text: String,
+    pub last_result_note: String,
     pub paused: bool,
     pub target_reached: bool,
     pub force_reconnect_reason: Option<String>,
@@ -81,6 +99,12 @@ pub struct BotFsm {
     bag_qty_before: i32,
     bag_used_before: i32,
     submitted_at_ms: i64,
+    reply_deadline_ms: i64,
+    server_checking: bool,
+    bag_clean_retries: u8,
+    clean_for_done: bool,
+    drop_mgr: AutoDropManager,
+    monthly_box: MonthlyBoxOpener,
     cooldown_until_ms: i64,
     got_reply: bool,
     reply_status: String,
@@ -89,15 +113,7 @@ pub struct BotFsm {
     last_revive_ms: i64,
     last_move_ms: i64,
     last_npc_ms: i64,
-    captcha_sent_seq: u64,
-    captcha_sent_at_ms: i64,
-    captcha_retries: u8,
-    captcha_answer_queue: VecDeque<char>,
-    captcha_next_char_ms: i64,
-    captcha_active_since_ms: i64,
-    captcha_clear_hold_until_ms: i64,
-    captcha_interrupted_santa: bool,
-    captcha_recovery_retries: u8,
+    captcha: CaptchaController,
 }
 
 impl BotFsm {
@@ -108,6 +124,7 @@ impl BotFsm {
             state: GiftState::WaitWorld,
             fsm_state: "WaitWorld".into(),
             status_text: "Đang kết nối vào game...".into(),
+            last_result_note: String::new(),
             paused: false,
             target_reached: false,
             force_reconnect_reason: None,
@@ -126,6 +143,12 @@ impl BotFsm {
             bag_qty_before: 0,
             bag_used_before: 0,
             submitted_at_ms: 0,
+            reply_deadline_ms: 0,
+            server_checking: false,
+            bag_clean_retries: 0,
+            clean_for_done: false,
+            drop_mgr: AutoDropManager::default(),
+            monthly_box: MonthlyBoxOpener::default(),
             cooldown_until_ms: 0,
             got_reply: false,
             reply_status: String::new(),
@@ -134,26 +157,18 @@ impl BotFsm {
             last_revive_ms: 0,
             last_move_ms: 0,
             last_npc_ms: 0,
-            captcha_sent_seq: 0,
-            captcha_sent_at_ms: 0,
-            captcha_retries: 0,
-            captcha_answer_queue: VecDeque::new(),
-            captcha_next_char_ms: 0,
-            captcha_active_since_ms: 0,
-            captcha_clear_hold_until_ms: 0,
-            captcha_interrupted_santa: false,
-            captcha_recovery_retries: 0,
+            captcha: CaptchaController::default(),
         };
+        fsm.drop_mgr.apply_config(
+            fsm.profile.settings.drop_item_enabled,
+            &fsm.profile.settings.drop_item_ids,
+        );
         fsm.reload_queue(0);
         fsm
     }
 
     pub fn enqueue_captcha_answer(&mut self, ans: &str) {
-        self.captcha_answer_queue.clear();
-        for ch in ans.trim().chars().take(12) {
-            self.captcha_answer_queue.push_back(ch);
-        }
-        self.captcha_next_char_ms = 0;
+        self.captcha.enqueue_answer(ans);
     }
 
     pub fn current_code(&self) -> &str {
@@ -170,6 +185,10 @@ impl BotFsm {
 
     pub fn apply_profile(&mut self, next: GiftProfile, now_ms: i64) {
         self.profile = next;
+        self.drop_mgr.apply_config(
+            self.profile.settings.drop_item_enabled,
+            &self.profile.settings.drop_item_ids,
+        );
         self.reload_queue(now_ms);
     }
 
@@ -180,8 +199,8 @@ impl BotFsm {
         self.fail_count = 0;
         self.code_idx = 0;
         self.code_attempt = 0;
-        self.captcha_interrupted_santa = false;
-        self.captcha_recovery_retries = 0;
+        self.captcha.reset_interrupt();
+        self.monthly_box.reset();
         self.bag_full_stopped = false;
         self.done_emitted = false;
         self.target_reached = false;
@@ -214,9 +233,14 @@ impl BotFsm {
         self.nav.on_map_loaded(map_id, now_ms);
     }
 
-    pub fn on_server_text(&mut self, text: &str, st: &SessionState, _now_ms: i64) {
+    pub fn on_server_text(&mut self, text: &str, st: &SessionState, now_ms: i64) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
+            return;
+        }
+        self.drop_mgr.on_server_info(trimmed, now_ms);
+        if self.state == GiftState::OpenMonthlyBox {
+            self.monthly_box.on_server_text(trimmed);
             return;
         }
         if self.state != GiftState::WaitServerReply || self.got_reply {
@@ -224,6 +248,16 @@ impl BotFsm {
         }
         let bag_delta = self.compute_bag_delta(st);
         let cls = classify_server_reply(trimmed, bag_delta);
+        if cls == STATUS_CHECKING {
+            let secs = extract_wait_seconds(trimmed).unwrap_or(20);
+            let extended = now_ms + (secs + 12) * 1000;
+            if extended > self.reply_deadline_ms {
+                self.reply_deadline_ms = extended;
+            }
+            self.server_checking = true;
+            self.status_text = format!("Server đang kiểm tra [{}] (~{}s)...", self.current_code(), secs);
+            return;
+        }
         if cls == STATUS_IGNORE {
             if !is_broadcast_noise(trimmed) && self.last_raw_message.is_empty() {
                 self.last_raw_message = trimmed.to_string();
@@ -276,19 +310,19 @@ impl BotFsm {
             return;
         }
 
-        if self.queue.is_empty() || self.code_idx >= self.queue.len() {
+        let need_monthly_work = self.profile.open_monthly_box_only && !self.monthly_box.completed;
+        if self.state != GiftState::CleanBag
+            && self.state != GiftState::OpenMonthlyBox
+            && !need_monthly_work
+            && (self.queue.is_empty() || self.code_idx >= self.queue.len())
+        {
             self.transition(GiftState::Done, now_ms, "Đã xử lý xong toàn bộ mã".into());
             self.emit_done_if_needed();
             return;
         }
 
         if !st.in_world() {
-            if st.captcha.is_none() {
-                self.captcha_sent_seq = 0;
-                self.captcha_sent_at_ms = 0;
-                self.captcha_retries = 0;
-                self.captcha_answer_queue.clear();
-            }
+            self.captcha.on_out_of_world(st.captcha.is_some());
             if self.state != GiftState::WaitWorld {
                 self.transition(GiftState::WaitWorld, now_ms, "Đang tải map / chờ vào game".into());
             }
@@ -307,101 +341,39 @@ impl BotFsm {
             return;
         }
 
-        // Giải Captcha chuẩn 1-1 reg-up-vao-pt: khóa cứng toàn bộ Xmap/Santa/timeout khi đang có Captcha + chờ ổn định 450ms sau khi nổ
-        if let Some(cap) = st.captcha.as_ref() {
-            if self.captcha_active_since_ms == 0 {
-                self.captcha_active_since_ms = now_ms;
-            }
-            if now_ms - self.captcha_active_since_ms >= CAPTCHA_MAX_STUCK_MS {
-                self.captcha_active_since_ms = 0;
-                self.captcha_clear_hold_until_ms = 0;
-                self.captcha_interrupted_santa = false;
-                self.captcha_answer_queue.clear();
-                let msg = "Captcha kẹt quá 35s — tự kết nối lại lấy ảnh mới".to_string();
+        let santa_busy = matches!(
+            self.state,
+            GiftState::OpenSantaMenu | GiftState::WaitClientInput | GiftState::WaitServerReply
+        ) && !self.got_reply
+            && self.compute_bag_delta(st) <= 0;
+        match self.captcha.tick(st, santa_busy, now_ms, out_pkts, &mut self.outbound) {
+            CaptchaTickOutcome::StuckReconnect(msg) => {
                 self.fsm_state = "Reconnect".into();
                 self.status_text = msg.clone();
                 self.force_reconnect_reason = Some(msg);
                 return;
             }
-            if matches!(
-                self.state,
-                GiftState::OpenSantaMenu | GiftState::WaitClientInput | GiftState::WaitServerReply
-            ) && !self.got_reply
-                && self.compute_bag_delta(st) <= 0
-            {
-                self.captcha_interrupted_santa = true;
-            }
-            if self.state == GiftState::WaitServerReply {
-                self.submitted_at_ms = now_ms;
-            }
-            if !self.captcha_answer_queue.is_empty() {
-                if now_ms >= self.captcha_next_char_ms {
-                    if let Some(ch) = self.captcha_answer_queue.pop_front() {
-                        out_pkts.push(tx::mob_captcha_char(ch));
-                        self.captcha_next_char_ms = now_ms + 150;
-                    }
+            CaptchaTickOutcome::Holding(label) => {
+                if self.state == GiftState::WaitServerReply {
+                    let rem = (self.reply_deadline_ms - now_ms).max(4000);
+                    self.submitted_at_ms = now_ms;
+                    self.reply_deadline_ms = now_ms + rem;
                 }
-            } else {
-                let is_new = cap.seq != self.captcha_sent_seq;
-                let should_retry = !is_new
-                    && self.captcha_retries < 4
-                    && self.captcha_sent_at_ms > 0
-                    && now_ms - self.captcha_sent_at_ms >= 7_000;
-                if is_new || should_retry {
-                    if is_new {
-                        self.captcha_sent_seq = cap.seq;
-                        self.captcha_retries = 0;
-                    } else {
-                        self.captcha_retries += 1;
-                    }
-                    self.captcha_sent_at_ms = now_ms;
-                    self.outbound.push(OutboundMsg::Captcha {
-                        request_id: format!("cap_{}_{}", cap.seq, self.captcha_retries),
-                        png_bytes: cap.png_bytes.clone(),
-                        hint: cap.challenge.clone(),
-                    });
-                }
+                self.fsm_state = "Captcha".into();
+                self.status_text = label.into();
+                return;
             }
-            self.fsm_state = "Captcha".into();
-            self.status_text = "Đang giải Captcha — tạm khóa nhập mã...".into();
-            return;
-        }
-        self.captcha_sent_seq = 0;
-        self.captcha_sent_at_ms = 0;
-        self.captcha_retries = 0;
-        self.captcha_answer_queue.clear();
-
-        if self.captcha_active_since_ms > 0 {
-            self.captcha_active_since_ms = 0;
-            self.captcha_clear_hold_until_ms = now_ms + 450;
-            if self.state == GiftState::WaitServerReply {
-                self.submitted_at_ms = now_ms;
-            }
-        }
-        if self.captcha_clear_hold_until_ms > 0 && now_ms < self.captcha_clear_hold_until_ms {
-            self.fsm_state = "Captcha".into();
-            self.status_text = "Captcha đã giải — chờ ổn định...".into();
-            return;
-        }
-        self.captcha_clear_hold_until_ms = 0;
-
-        if self.captcha_interrupted_santa {
-            self.captcha_interrupted_santa = false;
-            match self.state {
+            CaptchaTickOutcome::RecoveredFromInterrupt => match self.state {
                 GiftState::WaitServerReply => {
                     if !self.got_reply
                         && self.compute_bag_delta(st) <= 0
-                        && self.captcha_recovery_retries < MAX_CAPTCHA_RECOVERY_RETRIES
+                        && self.captcha.recovery_retries < MAX_CAPTCHA_RECOVERY_RETRIES
                     {
-                        self.captcha_recovery_retries += 1;
+                        self.captcha.recovery_retries += 1;
                         st.menu = None;
                         st.client_input = None;
                         let cur = self.current_code().to_string();
-                        self.transition(
-                            GiftState::MoveToSanta,
-                            now_ms,
-                            format!("Captcha đã giải — gửi lại mã [{}]", cur),
-                        );
+                        self.transition(GiftState::MoveToSanta, now_ms, format!("Captcha đã giải — gửi lại mã [{}]", cur));
                     }
                 }
                 GiftState::OpenSantaMenu | GiftState::WaitClientInput => {
@@ -410,11 +382,26 @@ impl BotFsm {
                     self.transition(GiftState::MoveToSanta, now_ms, "Captcha đã giải — mở lại Santa".into());
                 }
                 _ => {}
-            }
+            },
+            CaptchaTickOutcome::Idle => {}
         }
 
         match self.state {
             GiftState::WaitWorld | GiftState::Revive => {
+                if self.state_entered_ms == 0 {
+                    self.state_entered_ms = now_ms;
+                }
+                if st.bag.is_empty()
+                    && (self.profile.open_monthly_box_only || self.profile.settings.auto_open_monthly_box)
+                    && now_ms - self.state_entered_ms < 1500
+                {
+                    self.status_text = "Đang tải hành trang kiểm Hòm Nạp ĐT...".into();
+                    return;
+                }
+                if self.monthly_box.should_enter(&self.profile, st) {
+                    self.transition(GiftState::OpenMonthlyBox, now_ms, "Kiểm tra & mở Hòm Nạp đầu tháng...".into());
+                    return;
+                }
                 if st.map_id == MAP_DAO_KAME {
                     self.transition(GiftState::MoveToSanta, now_ms, "Đã ở Đảo Kamê — tìm Santa".into());
                 } else {
@@ -423,6 +410,30 @@ impl BotFsm {
                         now_ms,
                         format!("Xmap Đảo Kamê (Map 5) từ Map {}", st.map_id),
                     );
+                }
+            }
+            GiftState::OpenMonthlyBox => {
+                if let Some(rep) = self.monthly_box.tick(st, now_ms, out_pkts, &mut self.status_text) {
+                    self.last_result_note = rep.message.clone();
+                    self.outbound.push(OutboundMsg::MonthlyBoxResult {
+                        opened: rep.opened,
+                        green_gain: rep.green_gain,
+                        pink_gain: rep.pink_gain,
+                        gems_green: rep.gems_green,
+                        gems_pink: rep.gems_pink,
+                        remaining: rep.remaining,
+                        unlocked_fan_cung: rep.unlocked_fan_cung,
+                        message: rep.message.clone(),
+                    });
+                    if self.profile.open_monthly_box_only || self.queue.is_empty() {
+                        self.bag_full_stopped = rep.bag_full;
+                        self.transition(GiftState::Done, now_ms, rep.message);
+                        self.emit_done_if_needed();
+                    } else if st.map_id == MAP_DAO_KAME {
+                        self.transition(GiftState::MoveToSanta, now_ms, "Đã mở Hòm ĐT — tìm Santa nhập mã".into());
+                    } else {
+                        self.transition(GiftState::NavigateDaoKame, now_ms, "Đã mở Hòm ĐT — Xmap Đảo Kamê".into());
+                    }
                 }
             }
             GiftState::NavigateDaoKame => {
@@ -436,14 +447,21 @@ impl BotFsm {
                 }
                 let pkts = self.nav.tick(st, graph, world, now_ms);
                 out_pkts.extend(pkts);
-                self.status_text = format!("Xmap Đảo Kamê ({} -> Map 5)", st.map_name);
+                for log in self.nav.pending_logs.drain(..) {
+                    self.outbound.push(OutboundMsg::Event { kind: "stuck".into(), message: log });
+                }
+                self.tick_drop_background(st, world, now_ms, out_pkts);
+                let next_to = self.nav.current_step_to_map().map(|m| format!("->M{}", m)).unwrap_or_default();
+                self.status_text = format!("Xmap Đảo Kamê ({} {} ({},{}))", st.map_name, next_to, st.cx, st.cy);
             }
-            GiftState::MoveToSanta => self.tick_move_to_santa(st, now_ms, out_pkts),
-            GiftState::OpenSantaMenu => self.tick_open_santa_menu(st, now_ms, out_pkts),
+            GiftState::CleanBag => self.tick_clean_bag(st, world, now_ms, out_pkts),
+            GiftState::MoveToSanta => self.tick_move_to_santa(st, world, now_ms, out_pkts),
+            GiftState::OpenSantaMenu => self.tick_open_santa_menu(st, world, now_ms, out_pkts),
             GiftState::WaitClientInput => self.tick_wait_client_input(st, now_ms, out_pkts),
-            GiftState::WaitServerReply => self.tick_wait_server_reply(st, now_ms),
+            GiftState::WaitServerReply => self.tick_wait_server_reply(st, world, now_ms),
             GiftState::CooldownNext => {
-                if now_ms >= self.cooldown_until_ms {
+                self.tick_drop_background(st, world, now_ms, out_pkts);
+                if now_ms >= self.cooldown_until_ms && !self.drop_mgr.is_waiting_confirm() {
                     let cur = self.current_code().to_string();
                     self.transition(GiftState::MoveToSanta, now_ms, format!("Chuẩn bị nhập mã [{}]", cur));
                 }
@@ -452,7 +470,45 @@ impl BotFsm {
         }
     }
 
-    fn tick_move_to_santa(&mut self, st: &mut SessionState, now_ms: i64, out_pkts: &mut Vec<Packet>) {
+    fn tick_drop_background(&mut self, st: &mut SessionState, world: &SharedWorld, now_ms: i64, out_pkts: &mut Vec<Packet>) {
+        if let Some(msg) = self.drop_mgr.tick(st, world, now_ms, out_pkts) {
+            self.outbound.push(OutboundMsg::Event { kind: "drop_item".into(), message: msg });
+        }
+    }
+
+    fn tick_clean_bag(&mut self, st: &mut SessionState, world: &SharedWorld, now_ms: i64, out_pkts: &mut Vec<Packet>) {
+        self.tick_drop_background(st, world, now_ms, out_pkts);
+        let timed_out = now_ms - self.state_entered_ms >= MAX_CLEAN_BAG_MS;
+        let has_more = self.drop_mgr.is_waiting_confirm() || self.drop_mgr.has_droppable_item(st, world, now_ms);
+        if !has_more || timed_out {
+            if self.clean_for_done {
+                let summary = format!(
+                    "Hoàn tất {} mã ({} OK · {} đã dùng · {} lỗi)",
+                    self.queue.len(), self.ok_count, self.used_count, self.fail_count
+                );
+                self.transition(GiftState::Done, now_ms, summary);
+                self.emit_done_if_needed();
+            } else {
+                let cur = self.current_code().to_string();
+                self.transition(GiftState::MoveToSanta, now_ms, format!("Đã dọn túi — nhập lại [{}]", cur));
+            }
+        }
+    }
+
+    fn tick_move_to_santa(&mut self, st: &mut SessionState, world: &SharedWorld, now_ms: i64, out_pkts: &mut Vec<Packet>) {
+        if self.drop_mgr.is_waiting_confirm() {
+            self.tick_drop_background(st, world, now_ms, out_pkts);
+            return;
+        }
+        if count_bag_free(st) <= PRE_CLEAN_FREE_SLOT_THRESHOLD
+            && self.bag_clean_retries < MAX_BAG_CLEAN_RETRIES
+            && self.drop_mgr.has_droppable_item(st, world, now_ms)
+        {
+            self.bag_clean_retries += 1;
+            self.clean_for_done = false;
+            self.transition(GiftState::CleanBag, now_ms, format!("Túi còn {} ô trống — tự vứt đồ rác trước khi nhập mã...", count_bag_free(st)));
+            return;
+        }
         if st.map_id != MAP_DAO_KAME {
             self.transition(GiftState::NavigateDaoKame, now_ms, "Lệch map — Xmap lại Đảo Kamê".into());
             return;
@@ -466,9 +522,18 @@ impl BotFsm {
 
         let dist = (st.cx as i32 - santa.x as i32).abs() + (st.cy as i32 - santa.y as i32).abs();
         if dist > 55 {
-            if now_ms - self.last_move_ms >= 140 {
+            if st.last_reset_point_ms > 0 && now_ms - st.last_reset_point_ms < 350 {
+                return;
+            }
+            if now_ms - self.last_move_ms >= 150 {
                 self.last_move_ms = now_ms;
-                let _ = teleport_to(st, santa.x, santa.y, true, out_pkts);
+                if st.reset_point_count >= 6 {
+                    st.reset_point_count = 0;
+                    let lift_y = (st.cy - 72).max(24);
+                    let _ = teleport_to(st, st.cx, lift_y, false, out_pkts);
+                } else {
+                    let _ = teleport_to(st, santa.x, santa.y, true, out_pkts);
+                }
             }
             self.status_text = format!("Đang tới Santa ({}px)", dist);
             return;
@@ -486,7 +551,7 @@ impl BotFsm {
         self.transition(GiftState::OpenSantaMenu, now_ms, format!("Mở menu Santa cho mã [{}]", cur));
     }
 
-    fn tick_open_santa_menu(&mut self, st: &mut SessionState, now_ms: i64, out_pkts: &mut Vec<Packet>) {
+    fn tick_open_santa_menu(&mut self, st: &mut SessionState, world: &SharedWorld, now_ms: i64, out_pkts: &mut Vec<Packet>) {
         if st.client_input.is_some() {
             self.submit_active_code(st, now_ms, out_pkts);
             return;
@@ -504,12 +569,14 @@ impl BotFsm {
                 );
                 return;
             }
-            self.finish_current_code(
-                STATUS_ERROR,
-                "Không tìm thấy mục Nhập mã quà tặng ở Santa".into(),
-                0,
-                now_ms,
-            );
+                self.finish_current_code(
+                    STATUS_ERROR,
+                    "Không tìm thấy mục Nhập mã quà tặng ở Santa".into(),
+                    0,
+                    st,
+                    world,
+                    now_ms,
+                );
             return;
         }
 
@@ -545,10 +612,12 @@ impl BotFsm {
         self.bag_qty_before = count_bag_qty(st);
         self.bag_used_before = count_bag_used(st);
         self.got_reply = false;
+        self.server_checking = false;
         self.reply_status.clear();
         self.reply_message.clear();
         self.last_raw_message.clear();
         self.submitted_at_ms = now_ms;
+        self.reply_deadline_ms = now_ms + (self.profile.settings.code_reply_timeout_sec.max(2) as i64) * 1000;
         st.pending_info_queue.clear();
         st.pending_dialog_queue.clear();
 
@@ -560,30 +629,44 @@ impl BotFsm {
         );
     }
 
-    fn tick_wait_server_reply(&mut self, st: &SessionState, now_ms: i64) {
+    fn tick_wait_server_reply(&mut self, st: &SessionState, world: &SharedWorld, now_ms: i64) {
         let bag_delta = self.compute_bag_delta(st);
         if self.got_reply {
             let status = self.reply_status.clone();
             let msg = self.reply_message.clone();
-            if status == crate::bot::rules::STATUS_RETRY {
+            if status == STATUS_RETRY {
                 self.code_attempt += 1;
-                if self.code_attempt <= self.profile.settings.retry_per_code {
-                    let wait_ms = 3500 + (self.code_attempt as i64) * 1500;
+                let max_att = self.profile.settings.retry_per_code.max(4).min(5);
+                if self.code_attempt <= max_att {
+                    let wait_ms = compute_retry_backoff_ms(&msg, self.code_attempt);
                     self.cooldown_until_ms = now_ms + wait_ms;
                     let cur = self.current_code().to_string();
                     let att = self.code_attempt;
-                    let max_att = self.profile.settings.retry_per_code;
                     self.transition(
                         GiftState::CooldownNext,
                         now_ms,
-                        format!("Server quá tải [{}] — nghỉ {}s thử lại ({}/{})", cur, wait_ms / 1000, att, max_att),
+                        format!("Server hẹn chờ [{}] — nghỉ {}s thử lại ({}/{})", cur, wait_ms / 1000, att, max_att),
                     );
                     return;
                 }
-                self.finish_current_code(STATUS_ERROR, msg, bag_delta, now_ms);
+                self.finish_current_code(STATUS_ERROR, msg, bag_delta, st, world, now_ms);
                 return;
             }
-            self.finish_current_code(&status, msg, bag_delta, now_ms);
+            if status == STATUS_BAG_FULL
+                && self.bag_clean_retries < MAX_BAG_CLEAN_RETRIES
+                && self.drop_mgr.has_droppable_item(st, world, now_ms)
+            {
+                self.bag_clean_retries += 1;
+                self.clean_for_done = false;
+                let cur = self.current_code().to_string();
+                self.transition(
+                    GiftState::CleanBag,
+                    now_ms,
+                    format!("Hành trang đầy — đang tự vứt đồ theo ID rồi nhập lại [{}]", cur),
+                );
+                return;
+            }
+            self.finish_current_code(&status, msg, bag_delta, st, world, now_ms);
             return;
         }
         if bag_delta > 0 && now_ms - self.submitted_at_ms >= 900 {
@@ -592,15 +675,13 @@ impl BotFsm {
             } else {
                 self.last_raw_message.clone()
             };
-            self.finish_current_code(STATUS_OK, msg, bag_delta, now_ms);
+            self.finish_current_code(STATUS_OK, msg, bag_delta, st, world, now_ms);
             return;
         }
-
-        let timeout_ms = (self.profile.settings.code_reply_timeout_sec.max(2) as i64) * 1000;
-        if now_ms - self.submitted_at_ms >= timeout_ms {
+        if now_ms >= self.reply_deadline_ms {
             if !self.last_raw_message.is_empty() {
                 let raw = self.last_raw_message.clone();
-                self.finish_current_code(STATUS_ERROR, raw, bag_delta, now_ms);
+                self.finish_current_code(STATUS_ERROR, raw, bag_delta, st, world, now_ms);
                 return;
             }
             self.code_attempt += 1;
@@ -614,52 +695,47 @@ impl BotFsm {
                     format!("Quá hạn phản hồi [{}] — thử lại ({}/{})", cur, att, max_att),
                 );
             } else {
-                self.finish_current_code(STATUS_ERROR, "Hết thời gian chờ phản hồi server".into(), 0, now_ms);
+                let msg = if self.server_checking { "Hết thời gian chờ server kiểm tra mã" } else { "Hết thời gian chờ phản hồi server" };
+                self.finish_current_code(STATUS_ERROR, msg.into(), 0, st, world, now_ms);
             }
         }
     }
 
-    fn finish_current_code(&mut self, status: &str, message: String, bag_delta: i32, now_ms: i64) {
+    fn finish_current_code(&mut self, status: &str, message: String, bag_delta: i32, st: &SessionState, world: &SharedWorld, now_ms: i64) {
         let code = self.current_code().to_string();
+        let was_checking = self.server_checking;
         self.handled.insert(code.to_ascii_lowercase());
-        self.outbound.push(OutboundMsg::CodeResult {
-            code: code.clone(),
-            status: status.to_string(),
-            message,
-            bag_delta,
-        });
-
+        self.last_result_note = format!("[{}] {}: {}", code, status.to_uppercase(), message);
+        self.outbound.push(OutboundMsg::CodeResult { code: code.clone(), status: status.to_string(), message, bag_delta });
         match status {
             STATUS_OK => self.ok_count += 1,
             STATUS_USED => self.used_count += 1,
             _ => self.fail_count += 1,
         }
         self.code_attempt = 0;
-        self.captcha_interrupted_santa = false;
-        self.captcha_recovery_retries = 0;
-
+        self.bag_clean_retries = 0;
+        self.server_checking = false;
+        self.captcha.reset_interrupt();
         if status == STATUS_BAG_FULL {
             self.bag_full_stopped = true;
             self.transition(GiftState::Done, now_ms, "Hành trang đầy — dừng nhập mã kế".into());
             self.emit_done_if_needed();
             return;
         }
-
         self.code_idx += 1;
         if self.code_idx >= self.queue.len() {
-            let summary = format!(
-                "Hoàn tất {} mã ({} OK · {} đã dùng · {} lỗi)",
-                self.queue.len(),
-                self.ok_count,
-                self.used_count,
-                self.fail_count
-            );
+            if self.drop_mgr.has_droppable_item(st, world, now_ms) {
+                self.clean_for_done = true;
+                self.transition(GiftState::CleanBag, now_ms, "Đang vứt đồ theo ID trước khi hoàn tất...".into());
+                return;
+            }
+            let summary = format!("Hoàn tất {} mã ({} OK · {} đã dùng · {} lỗi)", self.queue.len(), self.ok_count, self.used_count, self.fail_count);
             self.transition(GiftState::Done, now_ms, summary);
             self.emit_done_if_needed();
             return;
         }
-
-        let delay = self.profile.settings.delay_between_codes_ms.max(300);
+        let mut delay = self.profile.settings.delay_between_codes_ms.max(300);
+        if was_checking { delay = delay.max(2_500); }
         self.cooldown_until_ms = now_ms + delay;
         self.transition(GiftState::CooldownNext, now_ms, format!("Xong [{}] ({}) — chờ mã kế...", code, status));
     }

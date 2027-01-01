@@ -89,6 +89,10 @@ type Settings struct {
 	AutoStopWhenDone    bool           `json:"auto_stop_when_done"`    // nhập hết mã tự tắt tab xoay acc kế
 	SkipAlreadyHandled  bool           `json:"skip_already_handled"`   // tự bỏ qua mã đã có trạng thái ok/used/invalid
 
+	// Tự động vứt đồ theo ID (chuẩn Mod PC: bảo vệ SKH, sao pha lê, đồ nâng cấp & vật phẩm thiết yếu)
+	DropItemEnabled bool   `json:"drop_item_enabled"`
+	DropItemIDs     string `json:"drop_item_ids"`
+
 	// Tốc độ & Tối ưu VPS
 	GameSpeed   float64 `json:"game_speed"`
 	CharSpeed   int     `json:"char_speed"`

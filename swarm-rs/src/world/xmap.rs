@@ -351,7 +351,16 @@ impl Navigator {
             };
         }
 
-        let Some(wp) = chosen else { return };
+        let Some(wp) = chosen else {
+            if self.step_stalls >= 1 && self.last_logged_stall_step != self.step_stalls {
+                self.last_logged_stall_step = self.step_stalls;
+                self.pending_logs.push(format!(
+                    "NAV_NO_WP map={}->{} wps={} npcs={} me=({},{}) hp={}",
+                    st.map_id, edge.to_map, st.waypoints.len(), st.npcs.len(), st.cx, st.cy, st.hp
+                ));
+            }
+            return;
+        };
         let prelim_x = compute_portal_target(
             wp.min_x,
             wp.min_y,
@@ -404,6 +413,24 @@ impl Navigator {
             ));
         }
 
+        // Land smoothly in safe interior X if high in the sky (`cy <= 24`) above a ground portal (Map 3/15/18 anti-RESET_POINT).
+        if st.cy <= 24 && ty > 48 && !is_air_map(st.map_id) {
+            if now_ms - self.last_move_ms >= 145 {
+                self.last_move_ms = now_ms;
+                let safe_x = st.cx.clamp(36, (map_w - 36).max(36));
+                let fy_here = st
+                    .map_grid
+                    .as_ref()
+                    .map(|g| g.find_floor_y(&st.tile_types, safe_x, ty))
+                    .unwrap_or(ty);
+                let hop = if st.reset_point_count >= 1 { 48 } else { 72 };
+                fast_nav_move_to(st, safe_x, fy_here, false, hop, now_ms, out);
+                self.last_sent_x = st.cx_send;
+                self.last_sent_y = st.cy_send;
+            }
+            return;
+        }
+
         if now_ms - self.last_change_req_ms < 850 {
             return;
         }
@@ -411,17 +438,15 @@ impl Navigator {
         self.last_dst_y = ty;
         let inside_before = is_inside_wp(st.cx, st.cy, &wp, st.map_id);
         if !inside_before {
-            if now_ms - self.last_move_ms < 125 {
+            if now_ms - self.last_move_ms < 140 {
                 return;
             }
             self.last_move_ms = now_ms;
-            let near_portal = (st.cx - tx).abs() <= 96 && (st.cy - ty).abs() <= 96;
-            let hop_cap = if st.reset_point_count >= 2 {
+            let near_portal = (st.cx - tx).abs() <= 140 && (st.cy - ty).abs() <= 140;
+            let hop_cap = if st.reset_point_count >= 1 || near_portal {
                 48
-            } else if st.reset_point_count >= 1 || near_portal {
-                64
             } else {
-                116
+                96
             };
             let moved_done = fast_nav_move_to(st, tx, ty, false, hop_cap, now_ms, out);
             self.last_sent_x = st.cx_send;

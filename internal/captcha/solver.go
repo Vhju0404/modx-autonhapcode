@@ -107,17 +107,23 @@ func ParseAnswer(raw string) (string, string) {
 
 // SolveBase64 gửi ảnh PNG base64 tới máy chủ giải Captcha và trả về mã đã giải + độ trễ ms.
 func SolveBase64(ctx context.Context, rawURL, apiKey, pngBase64 string) (string, int64, error) {
+	res, err := SolveBase64WithMeta(ctx, rawURL, apiKey, pngBase64)
+	return res.Answer, res.LatencyMs, err
+}
+
+// SolveBase64WithMeta gửi ảnh PNG base64 và trả về kèm sample_id (X-Sample-Id / JSON sample_id).
+func SolveBase64WithMeta(ctx context.Context, rawURL, apiKey, pngBase64 string) (SolveResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	target := EffectiveURL(rawURL)
 	parsed, err := url.Parse(target)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || strings.TrimSpace(parsed.Host) == "" {
-		return "", 0, errors.New("URL API Captcha không hợp lệ")
+		return SolveResult{}, errors.New("URL API Captcha không hợp lệ")
 	}
 	img := strings.TrimSpace(pngBase64)
 	if img == "" {
-		return "", 0, errors.New("thiếu dữ liệu ảnh captcha")
+		return SolveResult{}, errors.New("thiếu dữ liệu ảnh captcha")
 	}
 	key := strings.TrimSpace(apiKey)
 
@@ -130,7 +136,7 @@ func SolveBase64(ctx context.Context, rawURL, apiKey, pngBase64 string) (string,
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", 0, err
+		return SolveResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", clientUserAgent)
@@ -143,30 +149,42 @@ func SolveBase64(ctx context.Context, rawURL, apiKey, pngBase64 string) (string,
 	resp, err := client.Do(req)
 	ms := time.Since(start).Milliseconds()
 	if err != nil {
-		return "", ms, errors.New(formatNetErr(err))
+		return SolveResult{LatencyMs: ms}, errors.New(formatNetErr(err))
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
 	if err != nil {
-		return "", ms, fmt.Errorf("đọc phản hồi lỗi: %w", err)
+		return SolveResult{LatencyMs: ms}, fmt.Errorf("đọc phản hồi lỗi: %w", err)
 	}
 
 	rawBody := strings.TrimSpace(string(body))
 	ans, errReason := ParseAnswer(rawBody)
 	if resp.StatusCode >= 400 {
 		if errReason != "" {
-			return "", ms, fmt.Errorf("HTTP %d: %s", resp.StatusCode, errReason)
+			return SolveResult{LatencyMs: ms}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, errReason)
 		}
-		return "", ms, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateStr(rawBody, 120))
+		return SolveResult{LatencyMs: ms}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateStr(rawBody, 120))
 	}
 	if ans == "" {
 		if errReason == "" {
 			errReason = "không nhận được mã captcha"
 		}
-		return "", ms, errors.New(errReason)
+		return SolveResult{LatencyMs: ms}, errors.New(errReason)
 	}
-	return ans, ms, nil
+	sampleID := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Sample-Id")))
+	if !IsValidSampleID(sampleID) && strings.HasPrefix(rawBody, "{") {
+		var obj map[string]interface{}
+		if json.Unmarshal([]byte(rawBody), &obj) == nil {
+			if sid, ok := obj["sample_id"].(string); ok && IsValidSampleID(sid) {
+				sampleID = strings.ToLower(strings.TrimSpace(sid))
+			}
+		}
+	}
+	if !IsValidSampleID(sampleID) {
+		sampleID = ""
+	}
+	return SolveResult{Answer: ans, SampleID: sampleID, LatencyMs: ms}, nil
 }
 
 func firstErrText(m map[string]interface{}) string {

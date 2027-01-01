@@ -23,6 +23,8 @@ namespace Mod.GiftCode
         public int FpsLimit { get; set; } = 20;
         public bool BlackScreen { get; set; }
         public bool PrivacyMode { get; set; }
+        public bool DropItemEnabled { get; set; }
+        public string DropItemIds { get; set; } = "";
 
         public bool LoadFromProfileFile(string path)
         {
@@ -76,6 +78,9 @@ namespace Mod.GiftCode
             if (TryGetInt(st, "fps_limit", out int fps)) FpsLimit = System.Math.Clamp(fps, 8, 60);
             if (TryGetBool(st, "black_screen", out bool bs)) BlackScreen = bs;
             if (TryGetBool(st, "privacy_mode", out bool pm)) PrivacyMode = pm;
+            if (TryGetBool(st, "drop_item_enabled", out bool die)) DropItemEnabled = die;
+            if (st.TryGetProperty("drop_item_ids", out var dids) && dids.ValueKind == JsonValueKind.String)
+                DropItemIds = (dids.GetString() ?? "").Trim();
             if (st.TryGetProperty("eco_mode", out var em) && em.ValueKind == JsonValueKind.String)
                 EcoMode = (em.GetString() ?? "maponly").Trim().ToLowerInvariant();
         }

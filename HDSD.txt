@@ -1,0 +1,22 @@
+﻿HƯỚNG DẪN SỬ DỤNG — MOD X · H TEAM AUTO NHẬP CODE (GIFTCODE) v1.1.0
+
+1. Mở Phần Mềm & Tự Cập Nhật Nhanh Không Mất Data:
+   - Giải nén toàn bộ file ZIP ra một thư mục riêng (ví dụ C:\ModX_AutoNhapCode\) — giữ nguyên update.exe và thư mục game\ nằm cùng cấp với ModX_HTeam_AutoNhapCode.exe.
+   - Bấm đúp mở ModX_HTeam_AutoNhapCode.exe — giao diện QLTK C# Native WinForms mở thẳng, không mở trình duyệt và không tốn RAM trình duyệt.
+   - Tự cập nhật 1 chạm: Khi có bản mới, QLTK hiện thông báo ngay đầu cửa sổ — bấm Cập Nhật (hoặc chạy thẳng update.exe) để cập nhật tự động, BẢO TOÀN 100% thư mục data/ (tài khoản, proxy, lịch sử, cài đặt).
+
+2. Nhập Danh Sách Mã Quà Tặng (GiftCode):
+   - Dán mỗi dòng 1 mã vào khung Danh Sách Mã rồi bấm Lưu & Đồng Bộ Mã:
+     + Áp dụng mọi máy chủ: chucmung2027nr
+     + Chỉ định riêng cụm máy chủ: bunolientuc | super3, sv2, sv15
+   - Ghi nhận rõ chi tiết từng mã (Nhận OK / Đã dùng / Sai hoặc hết hạn / Đầy túi). Nếu 1 mã gặp lỗi chỉ bỏ qua riêng mã đó, tự động tiếp tục nhập các mã còn lại bình thường.
+
+3. Mở Hòm Quà Nạp Đầu Tháng (ID 2011) · Thống Kê Ngọc · Auto Vứt Đồ Rác Theo ID:
+   - Nút "Mở Hòm Nạp ĐT": Tự động vào game mở Hộp Quà Nạp Đầu Tháng (ID 2011) để kích hoạt danh hiệu Fan Cứng trước khi nhập code yêu cầu danh hiệu, đồng thời cập nhật lại số Ngọc Xanh và Hồng Ngọc.
+   - Nút "Thống Kê Ngọc": Xem nhanh tổng Ngọc Xanh & Hồng Ngọc của toàn bộ dàn tài khoản.
+   - Auto Vứt Đồ Rác theo ID (tab Cài Đặt & Tối Ưu): Nhập danh sách ID đồ rác cần dọn chống đầy túi khi nhận quà (khóa cứng bảo vệ đồ SKH, Sao Pha Lê, +cấp, Ngọc Rồng, Thỏi Vàng, TĐLT, Capsule, Porata, Hòm Nạp ĐT 2011).
+
+4. Chạy Dàn Tài Khoản & Proxy Fail-Closed (Fresh DNS Super 3):
+   - Nhập tài khoản dạng tk|mk|sv|proxy (hỗ trợ cả acc User không mật khẩu), chọn chạy theo dải Từ STT → Đến STT và số luồng song song.
+   - Chạy Ẩn (Rust IOCP ~0.2–1 MB/acc, 0% GPU) hoặc Chạy Hiện (Client Rust Up Zin 30 FPS sắc nét).
+   - Hỗ trợ Proxy HTTP/SOCKS5 Fail-Closed 100% và tra Fresh DNS Super 3 (1.1.1.1 / 8.8.8.8) chống lỗi Connect Server khi máy chủ đổi IP.

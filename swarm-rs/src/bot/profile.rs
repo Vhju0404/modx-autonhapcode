@@ -10,6 +10,12 @@ pub struct GiftSettings {
     pub code_reply_timeout_sec: u64,
     #[serde(default = "default_true")]
     pub auto_stop_when_done: bool,
+    #[serde(default)]
+    pub drop_item_enabled: bool,
+    #[serde(default)]
+    pub drop_item_ids: String,
+    #[serde(default)]
+    pub auto_open_monthly_box: bool,
 }
 
 fn default_delay_codes() -> i64 {
@@ -32,6 +38,9 @@ impl Default for GiftSettings {
             retry_per_code: default_retry(),
             code_reply_timeout_sec: default_timeout_sec(),
             auto_stop_when_done: true,
+            drop_item_enabled: false,
+            drop_item_ids: String::new(),
+            auto_open_monthly_box: false,
         }
     }
 }
@@ -42,6 +51,8 @@ pub struct GiftProfile {
     pub server: String,
     #[serde(default)]
     pub pending_codes: Vec<String>,
+    #[serde(default)]
+    pub open_monthly_box_only: bool,
     #[serde(default)]
     pub settings: GiftSettings,
 }

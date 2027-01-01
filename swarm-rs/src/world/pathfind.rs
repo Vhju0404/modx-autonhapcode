@@ -173,6 +173,13 @@ fn bfs_hop(
             if vx < 0 || vy < 0 || vx >= tmw || vy >= tmh {
                 continue;
             }
+            // Never route intermediate hops through extreme left/right border columns (`x < 24` or `x > pxw - 24`):
+            // TeaMobi rejects mid-air vertical movement at `pxw - 12` (Map 3/15/18 RESET_POINT storm).
+            // Only enter a border column at the exact goal tile `(ex, ey)` (portal height).
+            let is_border_col = tmw > 2 && (vx == 0 || vx == tmw - 1);
+            if is_border_col && (vx != ex || vy != ey) && (vx != sx || vy != sy) {
+                continue;
+            }
             let v = (vy as usize) * (tmw as usize) + (vx as usize);
             if parent[v] != usize::MAX {
                 continue;
@@ -302,5 +309,34 @@ mod tests {
         assert!(!done);
         assert_eq!(ny, 336, "must walk horizontally off cliff before dropping, got ({nx},{ny})");
         assert!(nx > 228, "must move right toward shaft, got ({nx},{ny})");
+    }
+
+    #[test]
+    fn bfs_never_drops_in_right_border_column_above_portal_like_map15_and_map3() {
+        // Reproduces live Map 15 (1248x576, tmw=52, tmh=24) stuck at me=(1212,24) -> portal dst=(1228,264).
+        let tmw = 52u16;
+        let tmh = 24u16;
+        let grid = MapGrid { tmw, tmh, maps: vec![0; (tmw * tmh) as usize] };
+        let mut types = vec![0i32; (tmw * tmh) as usize];
+        for x in 0..tmw as usize {
+            types[11 * tmw as usize + x] = T_TOP | T_SOLIDGROUND;
+        }
+        let mut cx = 1212i16;
+        let mut cy = 24i16;
+        let mut reached = false;
+        for _ in 0..20 {
+            let (nx, ny, done) = find_next_hop(&grid, &types, cx, cy, 1228, 264, 48).expect("path exists");
+            // Never enter border column x >= 1224 while still high above portal (y < 240)!
+            if ny < 240 {
+                assert!(nx < 1224, "entered forbidden border column in mid-air: ({cx},{cy})->({nx},{ny})");
+            }
+            cx = nx;
+            cy = ny;
+            if done {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "failed to reach portal (1228,264), stopped at ({cx},{cy})");
     }
 }

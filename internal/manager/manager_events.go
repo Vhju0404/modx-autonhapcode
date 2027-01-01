@@ -190,6 +190,12 @@ func (m *Manager) onEvent(accountID string, e socket.EventPayload) {
 	m.mu.Unlock()
 
 	switch e.Kind {
+	case "captcha_result":
+		msg := strings.ToLower(strings.TrimSpace(e.Message))
+		if msg == "ok" || msg == "wrong" {
+			m.reportCaptchaOutcome(accountID, msg == "ok")
+		}
+		return
 	case "fatal_error":
 		m.mu.Lock()
 		m.batchFailRounds[accountID] = maxBatchFailRounds
@@ -212,6 +218,7 @@ func (m *Manager) onCaptcha(accountID string, req socket.CaptchaPayload) {
 }
 
 func (m *Manager) onDisconnect(accountID string) {
+	m.clearCaptchaFeedback(accountID)
 	m.mu.Lock()
 	if rt := m.runtimes[accountID]; rt != nil {
 		rt.Connected = false

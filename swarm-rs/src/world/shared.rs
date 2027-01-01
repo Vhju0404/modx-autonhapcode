@@ -35,6 +35,14 @@ pub struct ItemTemplateMeta {
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
+pub struct ItemOptionTemplateMeta {
+    pub id: i16,
+    pub name: String,
+    pub opt_type: i8,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
 pub struct MobTemplateMeta {
     pub id: i16,
     pub mob_type: i8,
@@ -183,6 +191,7 @@ pub struct StaticMeta {
     pub mobs: HashMap<i16, MobTemplateMeta>,
     pub skills: HashMap<i16, SkillMeta>,
     pub items: HashMap<i16, ItemTemplateMeta>,
+    pub item_options: HashMap<i16, ItemOptionTemplateMeta>,
 }
 
 /// Read-only / write-once shared data across ALL sessions in the process (`Arc<SharedWorld>`).
@@ -270,6 +279,13 @@ impl SharedWorld {
             .ok()
             .and_then(|m| m.items.get(&tpl_id).map(|t| t.item_type))
             .unwrap_or(-1)
+    }
+
+    pub fn item_option_meta(&self, opt_id: i16) -> Option<(i8, String)> {
+        self.meta
+            .read()
+            .ok()
+            .and_then(|m| m.item_options.get(&opt_id).map(|o| (o.opt_type, o.name.clone())))
     }
 
     pub fn item_icon_id(&self, tpl_id: i16) -> i16 {

@@ -3,7 +3,10 @@ use std::io;
 use std::sync::Arc;
 
 use crate::proto::codec::Reader;
-use crate::world::shared::{ItemTemplateMeta, MobTemplateMeta, NpcTemplateMeta, SharedWorld, SkillMeta};
+use crate::world::shared::{
+    ItemOptionTemplateMeta, ItemTemplateMeta, MobTemplateMeta, NpcTemplateMeta, SharedWorld,
+    SkillMeta,
+};
 
 pub fn parse_tile_set(rd: &mut Reader<'_>, world: &Arc<SharedWorld>) -> io::Result<()> {
     let n_tile = rd.read_u8()? as usize;
@@ -146,7 +149,25 @@ pub fn parse_item_new(rd: &mut Reader<'_>, world: &Arc<SharedWorld>, forced_type
         }
         None => rd.read_i8()?,
     };
-    if t == 1 {
+    if t == 0 {
+        let n = rd.read_u16()? as usize;
+        let mut opts = HashMap::with_capacity(n);
+        for id in 0..n {
+            let name = rd.read_utf()?;
+            let opt_type = rd.read_i8()?;
+            opts.insert(
+                id as i16,
+                ItemOptionTemplateMeta {
+                    id: id as i16,
+                    name,
+                    opt_type,
+                },
+            );
+        }
+        if let Ok(mut m) = world.meta.write() {
+            m.item_options = opts;
+        }
+    } else if t == 1 {
         let n = rd.read_u16()? as usize;
         let mut items = HashMap::with_capacity(n);
         for id in 0..n {

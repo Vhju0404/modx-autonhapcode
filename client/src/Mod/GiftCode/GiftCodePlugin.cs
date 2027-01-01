@@ -20,6 +20,7 @@ namespace Mod.GiftCode
         private string _lastCaptchaHint = "";
         private long _captchaSentAtMs;
         private int _captchaRetries;
+        private bool _aiCaptchaAnswered;
         private const int MaxCaptchaRetries = 3;
         private const long CaptchaRetryIntervalMs = 7000L;
 
@@ -77,7 +78,12 @@ namespace Mod.GiftCode
                         && data.TryGetProperty("answer", out var ansEl)
                         && ansEl.ValueKind == JsonValueKind.String)
                     {
-                        ModHost.SubmitCaptchaAnswer(ansEl.GetString() ?? "");
+                        string ans = ansEl.GetString() ?? "";
+                        if (!string.IsNullOrWhiteSpace(ans))
+                        {
+                            _aiCaptchaAnswered = true;
+                            ModHost.SubmitCaptchaAnswer(ans);
+                        }
                     }
                     break;
                 case "exit":
@@ -100,6 +106,11 @@ namespace Mod.GiftCode
         public override void OnChatPopup(string text)
         {
             _engine?.OnServerMessage(text);
+        }
+
+        public override bool OnItemRequest(sbyte itemAction, string info, sbyte where, sbyte index)
+        {
+            return _engine != null && _engine.OnItemRequest(itemAction, where, index);
         }
 
         public override void OnDialog(string text)
@@ -140,6 +151,7 @@ namespace Mod.GiftCode
             _lastCaptchaHint = "";
             _captchaSentAtMs = 0;
             _captchaRetries = 0;
+            _aiCaptchaAnswered = false;
         }
 
         public override void OnCaptchaImage(byte[] pngBytes, string challenge)
@@ -148,12 +160,15 @@ namespace Mod.GiftCode
             _lastCaptchaPng = pngBytes;
             _lastCaptchaHint = challenge ?? "";
             _captchaRetries = 0;
+            _aiCaptchaAnswered = false;
             _captchaSentAtMs = Environment.TickCount64;
             _bridge?.SendCaptcha($"cap_{_captchaSeq}_0", pngBytes, _lastCaptchaHint);
         }
 
         public override void OnCaptchaExploded()
         {
+            if (_aiCaptchaAnswered)
+                _bridge?.SendEvent("captcha_result", "ok");
             ClearCaptchaCache();
         }
 

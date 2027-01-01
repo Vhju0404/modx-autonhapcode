@@ -36,6 +36,10 @@ fn rules_match_santa_menu_and_classify_replies() {
         classify_server_reply("Cần danh hiệu Fan cứng (Chi tiết xem tại diễn đàn, fanpage)", 0),
         STATUS_INVALID
     );
+    assert_eq!(
+        classify_server_reply("Đã hết số lượng quà tặng của Gift Code này. [1]", 0),
+        STATUS_INVALID
+    );
     assert_eq!(classify_server_reply("Hành trang đầy, không đủ chỗ trống", 0), STATUS_BAG_FULL);
     assert_eq!(
         classify_server_reply("Hệ thống đang quá tải, vui lòng thử lại sau ít phút.", 0),
@@ -92,11 +96,13 @@ fn dst_full_giftcode_redeem_two_codes_to_done() {
     let profile = GiftProfile {
         server: "super3".into(),
         pending_codes: vec!["baohiem200".into(), "bunolientuc".into()],
+        open_monthly_box_only: false,
         settings: GiftSettings {
             delay_between_codes_ms: 400,
             retry_per_code: 1,
             code_reply_timeout_sec: 5,
             auto_stop_when_done: true,
+            ..GiftSettings::default()
         },
     };
     let mut fsm = BotFsm::new(profile);
@@ -377,11 +383,13 @@ async fn fake_tcp_protocol_server_completes_giftcode_e2e() {
     let profile = GiftProfile {
         server: "super3".into(),
         pending_codes: vec!["baohiem200".into()],
+        open_monthly_box_only: false,
         settings: GiftSettings {
             delay_between_codes_ms: 300,
             retry_per_code: 1,
             code_reply_timeout_sec: 4,
             auto_stop_when_done: true,
+            ..GiftSettings::default()
         },
     };
 
@@ -475,11 +483,13 @@ fn dst_captcha_pauses_wait_reply_and_resubmits_without_timeout() {
     let profile = GiftProfile {
         server: "super3".into(),
         pending_codes: vec!["baohiem200".into()],
+        open_monthly_box_only: false,
         settings: GiftSettings {
             delay_between_codes_ms: 400,
             retry_per_code: 0, // Kể cả retry_per_code=0 cũng KHÔNG được timeout khi Captcha cắt ngang!
             code_reply_timeout_sec: 5,
             auto_stop_when_done: true,
+            ..GiftSettings::default()
         },
     };
     let mut fsm = BotFsm::new(profile);
@@ -594,4 +604,160 @@ fn dst_captcha_stuck_35s_triggers_reconnect() {
     assert!(fsm.force_reconnect_reason.is_none());
     fsm.tick(&mut st, &world, &graph, 36_000, &mut pkts);
     assert!(fsm.force_reconnect_reason.is_some());
+}
+
+#[test]
+fn dst_server_checking_23s_and_cho_mot_lat_nua_never_false_fail_or_bleed() {
+    let world = dummy_world();
+    let graph = MapGraph::nro_default();
+    let mut st = SessionState::default();
+    st.phase = ScreenPhase::InWorld;
+    st.char_id = 101;
+    st.char_name = "TestHero".into();
+    st.map_id = MAP_DAO_KAME;
+    st.hp = 1000;
+    st.hp_max = 1000;
+    st.cx = 945;
+    st.cy = 408;
+    st.bag = vec![None; 20];
+    st.npcs.push(NpcState { template_id: NPC_SANTA_ID, status: 1, x: 950, y: 408 });
+
+    let profile = GiftProfile {
+        server: "super3".into(),
+        pending_codes: vec!["LIKE1CAI".into(), "NOTOEL".into()],
+        open_monthly_box_only: false,
+        settings: GiftSettings {
+            delay_between_codes_ms: 1100,
+            retry_per_code: 2,
+            code_reply_timeout_sec: 6,
+            auto_stop_when_done: true,
+            ..GiftSettings::default()
+        },
+    };
+    let mut fsm = BotFsm::new(profile);
+    let mut pkts = Vec::new();
+
+    // Advance LIKE1CAI into WaitServerReply at t=1500
+    fsm.tick(&mut st, &world, &graph, 1000, &mut pkts);
+    fsm.tick(&mut st, &world, &graph, 1300, &mut pkts);
+    st.menu = Some(MenuState { npc_id: 39, chat: "".into(), options: vec!["Cửa hàng".into(), "Mở rộng".into(), "Nhập mã quà tặng".into()], is_magic_tree: false, use_cmd22: false });
+    fsm.tick(&mut st, &world, &graph, 1400, &mut pkts);
+    st.client_input = Some(ClientInputState { title: "Mã quà tặng".into(), fields: vec!["Gift Code".into()] });
+    fsm.tick(&mut st, &world, &graph, 1500, &mut pkts);
+    assert_eq!(fsm.state, GiftState::WaitServerReply);
+
+    // Server replies async queue message asking to wait 23s
+    fsm.on_server_text(
+        "Đang kiểm tra code, vui lòng chờ khoảng 23 giây. Nếu thoát game, quà sẽ được gửi khi bạn đăng nhập lại.",
+        &st,
+        1700,
+    );
+
+    // Even at t=10_000 (past 6s base timeout) and t=22_000, MUST STAY in WaitServerReply (NO false error!)
+    for t in [8_000i64, 15_000, 22_000] {
+        pkts.clear();
+        fsm.tick(&mut st, &world, &graph, t, &mut pkts);
+        assert_eq!(fsm.state, GiftState::WaitServerReply, "must still wait at t={}", t);
+        assert!(fsm.outbound.is_empty(), "must not emit premature error at t={}", t);
+    }
+
+    // At t=24_000 server delivers reward for LIKE1CAI
+    st.bag[0] = Some(ItemSlot { template_id: 1460, quantity: 1, index_ui: 0, options: vec![] });
+    fsm.on_server_text("Bạn nhận được Cờ Thông Noel", &st, 24_000);
+    fsm.tick(&mut st, &world, &graph, 24_100, &mut pkts);
+    assert_eq!(fsm.state, GiftState::CooldownNext);
+    assert!(fsm.outbound.iter().any(|m| matches!(
+        m,
+        OutboundMsg::CodeResult { code, status, .. } if code == "LIKE1CAI" && status == STATUS_OK
+    )));
+
+    // Move to NOTOEL after >= 2500ms settle delay -> receive "Vui lòng chờ một lát nữa" -> MUST RETRY, NOT ERROR!
+    fsm.tick(&mut st, &world, &graph, 27_000, &mut pkts);
+    assert_eq!(fsm.state, GiftState::MoveToSanta);
+    assert_eq!(fsm.current_code(), "NOTOEL");
+    fsm.tick(&mut st, &world, &graph, 27_300, &mut pkts);
+    st.menu = Some(MenuState { npc_id: 39, chat: "".into(), options: vec!["Cửa hàng".into(), "Mở rộng".into(), "Nhập mã quà tặng".into()], is_magic_tree: false, use_cmd22: false });
+    fsm.tick(&mut st, &world, &graph, 27_400, &mut pkts);
+    st.client_input = Some(ClientInputState { title: "Mã quà tặng".into(), fields: vec!["Gift Code".into()] });
+    fsm.tick(&mut st, &world, &graph, 27_500, &mut pkts);
+    fsm.outbound.clear();
+    fsm.on_server_text("Vui lòng chờ một lát nữa", &st, 27_600);
+    fsm.tick(&mut st, &world, &graph, 27_700, &mut pkts);
+    assert_eq!(fsm.state, GiftState::CooldownNext, "cho mot lat nua must trigger retry backoff");
+    assert!(fsm.outbound.is_empty(), "must NOT emit error on first cho mot lat nua");
+
+    // Retry NOTOEL after 10s backoff -> receives "Nạp ít nhất 10 ngọc..." -> instant STATUS_INVALID
+    fsm.tick(&mut st, &world, &graph, 38_000, &mut pkts);
+    fsm.tick(&mut st, &world, &graph, 38_300, &mut pkts);
+    st.menu = Some(MenuState { npc_id: 39, chat: "".into(), options: vec!["Cửa hàng".into(), "Mở rộng".into(), "Nhập mã quà tặng".into()], is_magic_tree: false, use_cmd22: false });
+    fsm.tick(&mut st, &world, &graph, 38_400, &mut pkts);
+    st.client_input = Some(ClientInputState { title: "Mã quà tặng".into(), fields: vec!["Gift Code".into()] });
+    fsm.tick(&mut st, &world, &graph, 38_500, &mut pkts);
+    fsm.on_server_text("Nạp ít nhất 10 ngọc. Chi tiết xem tại diễn đàn hoặc fanpage", &st, 38_600);
+    fsm.tick(&mut st, &world, &graph, 38_700, &mut pkts);
+    assert_eq!(fsm.state, GiftState::Done);
+    assert!(fsm.outbound.iter().any(|m| matches!(
+        m,
+        OutboundMsg::CodeResult { code, status, .. } if code == "NOTOEL" && status == STATUS_INVALID
+    )));
+}
+
+#[test]
+fn dst_bag_full_cleans_droppable_item_and_retries_code() {
+    let world = dummy_world();
+    {
+        let mut m = world.meta.write().unwrap();
+        m.items.insert(225, crate::world::shared::ItemTemplateMeta { id: 225, item_type: 27, gender: 3, name: "Mảnh đá vụn".into(), str_require: 0, icon_id: 0 });
+    }
+    let graph = MapGraph::nro_default();
+    let mut st = SessionState::default();
+    st.phase = ScreenPhase::InWorld;
+    st.char_id = 101;
+    st.char_name = "TestHero".into();
+    st.map_id = MAP_DAO_KAME;
+    st.hp = 1000;
+    st.hp_max = 1000;
+    st.cx = 945;
+    st.cy = 408;
+    st.bag = vec![None; 20];
+    st.bag[2] = Some(ItemSlot { template_id: 225, quantity: 1, index_ui: 2, options: vec![] });
+    st.npcs.push(NpcState { template_id: NPC_SANTA_ID, status: 1, x: 950, y: 408 });
+
+    let profile = GiftProfile {
+        server: "super3".into(),
+        pending_codes: vec!["NOTOEL".into()],
+        open_monthly_box_only: false,
+        settings: GiftSettings {
+            drop_item_enabled: true,
+            drop_item_ids: "225".into(),
+            ..GiftSettings::default()
+        },
+    };
+    let mut fsm = BotFsm::new(profile);
+    let mut pkts = Vec::new();
+
+    // Submit NOTOEL -> server says Hành trang đầy -> FSM enters CleanBag instead of stopping!
+    fsm.tick(&mut st, &world, &graph, 1000, &mut pkts);
+    fsm.tick(&mut st, &world, &graph, 1300, &mut pkts);
+    st.menu = Some(MenuState { npc_id: 39, chat: "".into(), options: vec!["Cửa hàng".into(), "Mở rộng".into(), "Nhập mã quà tặng".into()], is_magic_tree: false, use_cmd22: false });
+    fsm.tick(&mut st, &world, &graph, 1400, &mut pkts);
+    st.client_input = Some(ClientInputState { title: "Mã quà tặng".into(), fields: vec!["Gift Code".into()] });
+    fsm.tick(&mut st, &world, &graph, 1500, &mut pkts);
+    fsm.on_server_text("Hành trang đầy, không đủ chỗ trống", &st, 1600);
+    fsm.tick(&mut st, &world, &graph, 1700, &mut pkts);
+    assert_eq!(fsm.state, GiftState::CleanBag);
+
+    // Step 1 drop -> server sends cmd=-43 -> Step 2 confirm -> slot cleared -> FSM returns to MoveToSanta for NOTOEL!
+    pkts.clear();
+    fsm.tick(&mut st, &world, &graph, 3600, &mut pkts);
+    assert!(pkts.iter().any(|p| p.cmd == -43 && p.data == vec![1, 1, 2]));
+    st.pending_drop_confirm = Some((0, 1, 2));
+    pkts.clear();
+    fsm.tick(&mut st, &world, &graph, 3700, &mut pkts);
+    fsm.tick(&mut st, &world, &graph, 4200, &mut pkts);
+    assert!(pkts.iter().any(|p| p.cmd == -43 && p.data == vec![3, 1, 2]));
+    st.bag[2] = None;
+    fsm.tick(&mut st, &world, &graph, 4400, &mut pkts);
+    assert_eq!(fsm.state, GiftState::MoveToSanta);
+    assert_eq!(fsm.current_code(), "NOTOEL");
 }

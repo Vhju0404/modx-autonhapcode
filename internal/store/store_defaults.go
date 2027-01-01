@@ -100,6 +100,7 @@ func NormalizeSettings(cfg model.Settings) model.Settings {
 		cfg.MaxAccPerProxy = def.MaxAccPerProxy
 	}
 	cfg.GiftCodes = model.NormalizeGiftCodeRules(cfg.GiftCodes)
+	cfg.DropItemIDs = model.NormalizeDropItemIDs(cfg.DropItemIDs)
 	if cfg.DelayBetweenCodesMs < 300 || cfg.DelayBetweenCodesMs > 15000 {
 		cfg.DelayBetweenCodesMs = def.DelayBetweenCodesMs
 	}

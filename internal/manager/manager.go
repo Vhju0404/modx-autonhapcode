@@ -58,6 +58,7 @@ type Manager struct {
 	batchRunning       bool
 	batchHeadless      bool
 	batchWake          chan struct{}
+	manualStartGen     uint64
 	logs               []model.LogEntry
 
 	stickyMu       sync.Mutex
@@ -347,17 +348,74 @@ func (m *Manager) StopAccount(accountID, reason string) {
 
 func (m *Manager) StopAll() {
 	m.StopBatch()
-	m.mu.RLock()
+	m.mu.Lock()
+	m.manualStartGen++
 	ids := make([]string, 0, len(m.runtimes))
 	for id, rt := range m.runtimes {
 		if rt.Running || m.desiredRun[id] {
 			ids = append(ids, id)
 		}
 	}
-	m.mu.RUnlock()
+	m.mu.Unlock()
 	for _, id := range ids {
 		m.StopAccount(id, "Dừng toàn bộ")
 	}
+}
+
+// StartAccountsStaggered mở danh sách acc giãn theo StaggerMs nhưng tự hủy tức thì khi StopAll được gọi.
+func (m *Manager) StartAccountsStaggered(ids []string, headless *bool) (int, string) {
+	if len(ids) == 0 {
+		return 0, ""
+	}
+	if len(ids) == 1 {
+		if err := m.StartAccount(ids[0], headless); err != nil {
+			return 0, err.Error()
+		}
+		return 1, ""
+	}
+	m.mu.Lock()
+	m.manualStartGen++
+	myGen := m.manualStartGen
+	m.mu.Unlock()
+
+	started := 0
+	var lastErr string
+	firstIdx := -1
+	for idx, id := range ids {
+		if err := m.StartAccount(id, headless); err != nil {
+			lastErr = err.Error()
+		} else {
+			started++
+			firstIdx = idx
+			break
+		}
+	}
+	if firstIdx >= 0 && firstIdx+1 < len(ids) {
+		rest := append([]string(nil), ids[firstIdx+1:]...)
+		stagger := m.store.GetSettings().StaggerMs
+		if stagger < 800 {
+			stagger = 800
+		}
+		hl := headless
+		go func() {
+			for _, id := range rest {
+				select {
+				case <-m.ctx.Done():
+					return
+				case <-time.After(time.Duration(stagger) * time.Millisecond):
+				}
+				m.mu.RLock()
+				stillActive := m.manualStartGen == myGen
+				m.mu.RUnlock()
+				if !stillActive {
+					return
+				}
+				_ = m.StartAccount(id, hl)
+			}
+		}()
+		started += len(rest)
+	}
+	return started, lastErr
 }
 
 func (m *Manager) StartBatch(headless bool) error {

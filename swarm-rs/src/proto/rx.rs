@@ -502,8 +502,12 @@ fn dispatch_inner(
                 let challenge = rd.read_utf().unwrap_or_default();
                 st.captcha_seq = st.captcha_seq.wrapping_add(1).max(1);
                 st.captcha = Some(CaptchaState { seq: st.captcha_seq, png_bytes: png, challenge });
+                st.captcha_feedback_event = None;
+            } else if sub == 1 {
+                st.captcha_feedback_event = Some(1);
             } else if sub == 2 {
                 st.captcha = None;
+                st.captcha_feedback_event = Some(2);
             }
         }
         -111 => replies.push(tx::image_source_ack()),

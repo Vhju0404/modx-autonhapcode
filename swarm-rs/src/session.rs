@@ -55,6 +55,7 @@ pub async fn run_gift_session(
     let mut fsm = BotFsm::new(initial_profile);
     let started = Instant::now();
     let mut streak = 0u32;
+    let mut active_proxy = cfg.base_proxy.resolve_initial_sticky();
 
     loop {
         if let Some(rx_s) = stop_rx.as_mut() {
@@ -66,14 +67,13 @@ pub async fn run_gift_session(
             return SessionOutcome::StoppedByControl;
         }
 
-        let proxy = cfg.base_proxy.clone();
         let conn_res = if let Some(rx_s) = stop_rx.as_mut() {
             tokio::select! {
-                r = LiveConn::connect_and_handshake(&proxy, &cfg.server, &world.info_blob) => Some(r),
+                r = LiveConn::connect_and_handshake(&active_proxy, &cfg.server, &world.info_blob) => Some(r),
                 _ = rx_s => None,
             }
         } else {
-            Some(LiveConn::connect_and_handshake(&proxy, &cfg.server, &world.info_blob).await)
+            Some(LiveConn::connect_and_handshake(&active_proxy, &cfg.server, &world.info_blob).await)
         };
         let Some(conn_res) = conn_res else {
             return SessionOutcome::StoppedByControl;
@@ -85,12 +85,29 @@ pub async fn run_gift_session(
             }
             Err(e) => {
                 streak += 1;
+                if active_proxy.is_sticky_template() {
+                    let base = if streak >= 3 {
+                        cfg.base_proxy.strip_sticky_city_filter()
+                    } else {
+                        cfg.base_proxy.clone()
+                    };
+                    active_proxy = base.with_session_id(&crate::proxy::random_session_id());
+                    if let Some(h) = hub.as_mut() {
+                        h.set_active_proxy(active_proxy.masked_label());
+                    }
+                }
                 fsm.fsm_state = "Reconnect".into();
-                fsm.status_text = format!("Lỗi kết nối: {}", e);
+                fsm.status_text = format!("Lỗi kết nối ({}): {}", streak, e);
                 if let Some(h) = hub.as_ref() {
                     h.send_event("login_status", &fsm.status_text);
+                    h.send_telemetry(&SessionState::default(), &fsm);
                 }
-                if sleep_or_stop(connect_backoff_duration(streak), &mut stop_rx).await {
+                let wait = if active_proxy.is_sticky_template() {
+                    Duration::from_millis((1500 * streak.min(5) as u64).min(8000))
+                } else {
+                    connect_backoff_duration(streak)
+                };
+                if sleep_or_stop(wait, &mut stop_rx).await {
                     return SessionOutcome::StoppedByControl;
                 }
                 continue;
@@ -116,6 +133,7 @@ pub async fn run_gift_session(
         let mut last_zone = i8::MIN;
         let mut fatal_err: Option<String> = None;
         let mut retry_wait_secs: Option<u64> = None;
+        let mut need_rotate_sticky = false;
 
         loop {
             if let Some(rx_s) = stop_rx.as_mut() {
@@ -134,8 +152,9 @@ pub async fn run_gift_session(
             if !st.has_entered_world() {
                 loading_map_since = None;
                 if login_started.elapsed() >= Duration::from_secs(20) {
+                    need_rotate_sticky = true;
                     fsm.fsm_state = "Reconnect".into();
-                    fsm.status_text = "Quá thời gian vào game — kết nối lại".into();
+                    fsm.status_text = "Quá thời gian vào game — đổi IP kết nối lại".into();
                     if let Some(h) = hub.as_ref() {
                         h.send_telemetry(&st, &fsm);
                     }
@@ -283,7 +302,22 @@ pub async fn run_gift_session(
             Duration::from_secs(s)
         } else {
             streak += 1;
-            connect_backoff_duration(streak)
+            if (need_rotate_sticky || (!st.has_entered_world() && streak >= 2)) && active_proxy.is_sticky_template() {
+                let base = if streak >= 2 {
+                    cfg.base_proxy.strip_sticky_city_filter()
+                } else {
+                    cfg.base_proxy.clone()
+                };
+                active_proxy = base.with_session_id(&crate::proxy::random_session_id());
+                if let Some(h) = hub.as_mut() {
+                    h.set_active_proxy(active_proxy.masked_label());
+                }
+            }
+            if need_rotate_sticky && active_proxy.is_sticky_template() {
+                Duration::from_secs(2)
+            } else {
+                connect_backoff_duration(streak)
+            }
         };
         if sleep_or_stop(wait_dur, &mut stop_rx).await {
             return SessionOutcome::StoppedByControl;

@@ -26,25 +26,65 @@ namespace ModKit
 
             if (string.IsNullOrWhiteSpace(proxySpec))
             {
-                socket.Connect(targetHost, targetPort);
+                ConnectFreshHost(socket, targetHost, targetPort);
+                FreshDnsResolver.ApplyTcpKeepAlive(socket);
                 return;
             }
 
             if (!TryParse(proxySpec, out bool isSocks5, out string pHost, out int pPort, out string user, out string pass))
                 throw new IOException("Invalid proxy specification (fail-closed): " + proxySpec);
 
-            socket.Connect(pHost, pPort);
+            ConnectFreshHost(socket, pHost, pPort);
+            FreshDnsResolver.ApplyTcpKeepAlive(socket);
             NetworkStream stream = socket.GetStream();
             stream.ReadTimeout = 12000;
             stream.WriteTimeout = 12000;
 
-            if (isSocks5)
-                HandshakeSocks5(stream, targetHost, targetPort, user, pass);
-            else
-                HandshakeHttpConnect(stream, targetHost, targetPort, user, pass);
+            string dialTarget = FreshDnsResolver.ResolveTargetForProxy(targetHost);
+            try
+            {
+                if (isSocks5)
+                    HandshakeSocks5(stream, dialTarget, targetPort, user, pass);
+                else
+                    HandshakeHttpConnect(stream, dialTarget, targetPort, user, pass);
+            }
+            catch
+            {
+                FreshDnsResolver.Invalidate(targetHost);
+                throw;
+            }
 
             stream.ReadTimeout = Timeout.Infinite;
             stream.WriteTimeout = Timeout.Infinite;
+        }
+
+        private static void ConnectFreshHost(TcpClient socket, string host, int port)
+        {
+            var candidates = FreshDnsResolver.ResolveFresh(host);
+            if (candidates.Count == 0)
+            {
+                try { socket.Connect(host, port); return; }
+                catch
+                {
+                    FreshDnsResolver.Invalidate(host);
+                    throw;
+                }
+            }
+            Exception lastErr = null;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                try
+                {
+                    socket.Connect(candidates[i], port);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    lastErr = ex;
+                }
+            }
+            FreshDnsResolver.Invalidate(host);
+            throw lastErr ?? new IOException("Cannot connect to " + host + ":" + port);
         }
 
         public static bool TryParse(string raw, out bool isSocks5, out string host, out int port, out string user, out string pass)

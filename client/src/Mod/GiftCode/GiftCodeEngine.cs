@@ -10,6 +10,7 @@ namespace Mod.GiftCode
         WaitWorld,
         Revive,
         NavigateDaoKame,
+        CleanBag,
         MoveToSanta,
         OpenSantaMenu,
         WaitClientInput,
@@ -25,11 +26,14 @@ namespace Mod.GiftCode
     {
         private const string LeaseName = "GiftCode";
         private const int MaxCaptchaRecoveryRetries = 3;
+        private const int MaxBagCleanRetries = 3;
+        private const long MaxCleanBagMs = 30000L;
         public const long CaptchaSettleHoldMs = 450L;
         public const long CaptchaMaxStuckMs = 35000L;
 
         private readonly GiftCodeConfig _cfg;
         private readonly GiftCodeBridge _bridge;
+        private readonly AutoDropManager _dropMgr = new AutoDropManager();
 
         private readonly List<string> _queue = new List<string>();
         private readonly HashSet<string> _handled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -55,6 +59,10 @@ namespace Mod.GiftCode
         private int _bagQtyBeforeSubmit;
         private int _bagUsedBeforeSubmit;
         private long _submittedAtMs;
+        private long _replyDeadlineMs;
+        private bool _serverChecking;
+        private int _bagCleanRetries;
+        private bool _cleanForDone;
         private long _cooldownUntilMs;
         private bool _gotReply;
         private string _replyStatus = "";
@@ -98,6 +106,7 @@ namespace Mod.GiftCode
 
         public void ReloadQueueFromConfig()
         {
+            _dropMgr.ApplyConfig(_cfg.DropItemEnabled, _cfg.DropItemIds);
             _queue.Clear();
             for (int i = 0; i < _cfg.PendingCodes.Count; i++)
             {
@@ -124,13 +133,31 @@ namespace Mod.GiftCode
             _inputSeq++;
         }
 
+        public bool OnItemRequest(sbyte itemAction, sbyte where, sbyte index)
+        {
+            return _dropMgr.TryHandleDropConfirm(itemAction, where, index, Environment.TickCount64);
+        }
+
         public void OnServerMessage(string text)
         {
             if (string.IsNullOrWhiteSpace(text)) return;
+            long nowMs = Environment.TickCount64;
+            _dropMgr.OnServerInfo(text, nowMs);
             if (_state != GiftState.WaitServerReply || _gotReply) return;
 
             int bagDelta = ComputeBagDelta();
             string cls = GiftCodeRules.ClassifyServerReply(text, bagDelta);
+            if (cls == GiftCodeRules.StatusChecking)
+            {
+                int secs = GiftCodeRules.ExtractWaitSeconds(text);
+                if (secs <= 0) secs = 20;
+                long extended = nowMs + (secs + 12) * 1000L;
+                if (extended > _replyDeadlineMs) _replyDeadlineMs = extended;
+                _serverChecking = true;
+                StatusText = $"Server đang kiểm tra [{CurrentCode}] (~{secs}s)...";
+                ModHost.HudStatus = StatusText;
+                return;
+            }
             if (cls == GiftCodeRules.StatusIgnore)
             {
                 if (!GiftCodeRules.IsBroadcastNoise(text) && string.IsNullOrEmpty(_lastRawMessage))
@@ -146,6 +173,7 @@ namespace Mod.GiftCode
         {
             ControlLease.Release(LeaseName);
             MapRouter.Instance.Cancel();
+            _dropMgr.ResetPending();
             if (_state != GiftState.Done)
                 Transition(GiftState.WaitWorld, Environment.TickCount64, "Mất kết nối — chờ vào lại");
         }
@@ -190,7 +218,7 @@ namespace Mod.GiftCode
                 return;
             }
 
-            if (_queue.Count == 0 || _codeIndex >= _queue.Count)
+            if (_state != GiftState.CleanBag && (_queue.Count == 0 || _codeIndex >= _queue.Count))
             {
                 Transition(GiftState.Done, nowMs, "Đã xử lý xong toàn bộ mã");
                 EmitDoneIfNeeded();
@@ -239,7 +267,11 @@ namespace Mod.GiftCode
                     _captchaInterruptedSanta = true;
                 }
                 if (_state == GiftState.WaitServerReply)
+                {
+                    long rem = System.Math.Max(4000L, _replyDeadlineMs - nowMs);
                     _submittedAtMs = nowMs;
+                    _replyDeadlineMs = nowMs + rem;
+                }
             }
             if (ShouldPauseForCaptcha(hasCaptcha, nowMs, ref _captchaActiveSinceMs, ref _captchaClearHoldUntilMs))
             {
@@ -256,7 +288,11 @@ namespace Mod.GiftCode
                     return;
                 }
                 if (_state == GiftState.WaitServerReply)
+                {
+                    long rem = System.Math.Max(4000L, _replyDeadlineMs - nowMs);
                     _submittedAtMs = nowMs;
+                    _replyDeadlineMs = nowMs + rem;
+                }
                 StatusText = hasCaptcha ? "Đang giải Captcha — tạm khóa nhập mã..." : "Captcha đã giải — chờ ổn định...";
                 ModHost.HudStatus = StatusText;
                 return;
@@ -296,6 +332,9 @@ namespace Mod.GiftCode
                 case GiftState.NavigateDaoKame:
                     TickNavigateDaoKame(nowMs);
                     break;
+                case GiftState.CleanBag:
+                    TickCleanBag(nowMs);
+                    break;
                 case GiftState.MoveToSanta:
                     TickMoveToSanta(nowMs);
                     break;
@@ -309,9 +348,39 @@ namespace Mod.GiftCode
                     TickWaitServerReply(nowMs);
                     break;
                 case GiftState.CooldownNext:
-                    if (nowMs >= _cooldownUntilMs)
+                    TickDropBackground(nowMs);
+                    if (nowMs >= _cooldownUntilMs && !_dropMgr.IsWaitingConfirm)
                         Transition(GiftState.MoveToSanta, nowMs, $"Chuẩn bị nhập mã [{CurrentCode}]");
                     break;
+            }
+        }
+
+        private void TickDropBackground(long nowMs)
+        {
+            Item[] bag = GameOps.Me?.arrItemBag;
+            if (bag == null) return;
+            string log = _dropMgr.Tick(bag, nowMs, (t, w, idx, tpl) => Service.gI().useItem(t, w, idx, tpl));
+            if (!string.IsNullOrEmpty(log))
+                _bridge.SendEvent("drop_item", log);
+        }
+
+        private void TickCleanBag(long nowMs)
+        {
+            TickDropBackground(nowMs);
+            Item[] bag = GameOps.Me?.arrItemBag;
+            bool timedOut = nowMs - _stateEnteredAt >= MaxCleanBagMs;
+            bool hasMore = _dropMgr.IsWaitingConfirm || _dropMgr.HasDroppableItem(bag, nowMs);
+            if (!hasMore || timedOut)
+            {
+                if (_cleanForDone)
+                {
+                    Transition(GiftState.Done, nowMs, $"Hoàn tất {_queue.Count} mã ({_okCount} OK · {_usedCount} đã dùng · {_failCount} lỗi)");
+                    EmitDoneIfNeeded();
+                }
+                else
+                {
+                    Transition(GiftState.MoveToSanta, nowMs, $"Đã dọn túi — nhập lại [{CurrentCode}]");
+                }
             }
         }
 
@@ -342,11 +411,17 @@ namespace Mod.GiftCode
             }
             if (!MapRouter.Instance.IsBusy)
                 MapRouter.Instance.GoTo(GiftCodeRules.MapDaoKame);
+            TickDropBackground(nowMs);
             StatusText = $"Xmap Đảo Kamê ({TileMap.mapName} -> Map 5)";
         }
 
         private void TickMoveToSanta(long nowMs)
         {
+            if (_dropMgr.IsWaitingConfirm)
+            {
+                TickDropBackground(nowMs);
+                return;
+            }
             if (TileMap.mapID != GiftCodeRules.MapDaoKame)
             {
                 Transition(GiftState.NavigateDaoKame, nowMs, "Lệch map — Xmap lại Đảo Kamê");
@@ -456,10 +531,12 @@ namespace Mod.GiftCode
             _bagQtyBeforeSubmit = CountTotalBagQty();
             _bagUsedBeforeSubmit = CountUsedBagSlots();
             _gotReply = false;
+            _serverChecking = false;
             _replyStatus = "";
             _replyMessage = "";
             _lastRawMessage = "";
             _submittedAtMs = nowMs;
+            _replyDeadlineMs = nowMs + System.Math.Max(2000L, _cfg.CodeReplyTimeoutSec * 1000L);
 
             fields[0].setText(code);
             Service.gI().sendClientInput(fields);
@@ -477,14 +554,24 @@ namespace Mod.GiftCode
                 if (_replyStatus == GiftCodeRules.StatusRetry)
                 {
                     _codeAttempt++;
-                    if (_codeAttempt <= _cfg.RetryPerCode)
+                    int maxAtt = System.Math.Min(5, System.Math.Max(_cfg.RetryPerCode, 4));
+                    if (_codeAttempt <= maxAtt)
                     {
-                        long waitMs = 3500L + _codeAttempt * 1500L;
+                        long waitMs = GiftCodeRules.ComputeRetryBackoffMs(_replyMessage, _codeAttempt);
                         _cooldownUntilMs = nowMs + waitMs;
-                        Transition(GiftState.CooldownNext, nowMs, $"Server quá tải [{CurrentCode}] — nghỉ {waitMs / 1000}s thử lại ({_codeAttempt}/{_cfg.RetryPerCode})");
+                        Transition(GiftState.CooldownNext, nowMs, $"Server hẹn chờ [{CurrentCode}] — nghỉ {waitMs / 1000}s thử lại ({_codeAttempt}/{maxAtt})");
                         return;
                     }
                     FinishCurrentCode(GiftCodeRules.StatusError, _replyMessage, bagDelta, nowMs);
+                    return;
+                }
+                if (_replyStatus == GiftCodeRules.StatusBagFull
+                    && _bagCleanRetries < MaxBagCleanRetries
+                    && _dropMgr.HasDroppableItem(GameOps.Me?.arrItemBag, nowMs))
+                {
+                    _bagCleanRetries++;
+                    _cleanForDone = false;
+                    Transition(GiftState.CleanBag, nowMs, $"Hành trang đầy — đang tự vứt đồ theo ID rồi nhập lại [{CurrentCode}]");
                     return;
                 }
                 FinishCurrentCode(_replyStatus, _replyMessage, bagDelta, nowMs);
@@ -497,8 +584,7 @@ namespace Mod.GiftCode
                 return;
             }
 
-            long timeoutMs = System.Math.Max(2000L, _cfg.CodeReplyTimeoutSec * 1000L);
-            if (nowMs - _submittedAtMs >= timeoutMs)
+            if (nowMs >= _replyDeadlineMs)
             {
                 if (!string.IsNullOrEmpty(_lastRawMessage))
                 {
@@ -512,7 +598,8 @@ namespace Mod.GiftCode
                 }
                 else
                 {
-                    FinishCurrentCode(GiftCodeRules.StatusError, "Hết thời gian chờ phản hồi server", 0, nowMs);
+                    string errTxt = _serverChecking ? "Hết thời gian chờ server kiểm tra mã" : "Hết thời gian chờ phản hồi server";
+                    FinishCurrentCode(GiftCodeRules.StatusError, errTxt, 0, nowMs);
                 }
             }
         }
@@ -520,6 +607,7 @@ namespace Mod.GiftCode
         private void FinishCurrentCode(string status, string message, int bagDelta, long nowMs)
         {
             string code = CurrentCode;
+            bool wasChecking = _serverChecking;
             _handled.Add(code);
             _bridge.SendCodeResult(code, status, message, bagDelta);
 
@@ -532,6 +620,8 @@ namespace Mod.GiftCode
 
             DismissBlockingPopups();
             _codeAttempt = 0;
+            _bagCleanRetries = 0;
+            _serverChecking = false;
             _captchaInterruptedSanta = false;
             _captchaRecoveryRetries = 0;
 
@@ -546,12 +636,20 @@ namespace Mod.GiftCode
             _codeIndex++;
             if (_codeIndex >= _queue.Count)
             {
+                if (_dropMgr.HasDroppableItem(GameOps.Me?.arrItemBag, nowMs))
+                {
+                    _cleanForDone = true;
+                    Transition(GiftState.CleanBag, nowMs, "Đang vứt đồ theo ID trước khi hoàn tất...");
+                    return;
+                }
                 Transition(GiftState.Done, nowMs, $"Hoàn tất {_queue.Count} mã ({_okCount} OK · {_usedCount} đã dùng · {_failCount} lỗi)");
                 EmitDoneIfNeeded();
                 return;
             }
 
-            _cooldownUntilMs = nowMs + System.Math.Max(300L, _cfg.DelayBetweenCodesMs);
+            long delay = System.Math.Max(300L, _cfg.DelayBetweenCodesMs);
+            if (wasChecking && delay < 2500L) delay = 2500L;
+            _cooldownUntilMs = nowMs + delay;
             Transition(GiftState.CooldownNext, nowMs, $"Xong [{code}] ({status}) — chờ mã kế...");
         }
 

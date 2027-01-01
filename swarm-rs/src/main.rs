@@ -1,22 +1,10 @@
-mod accounts;
-mod bot;
-mod daemon;
-mod ipc;
-mod proto;
-mod proxy;
-mod session;
-mod session_conn;
-mod state;
-mod text;
-mod world;
-
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::daemon::run_daemon;
-use crate::world::graph::MapGraph;
-use crate::world::shared::SharedWorld;
+use nro_swarm::daemon::run_daemon;
+use nro_swarm::world::graph::MapGraph;
+use nro_swarm::world::shared::SharedWorld;
 
 fn resolve_assets_dir() -> PathBuf {
     for cand in [
@@ -51,7 +39,7 @@ async fn main() {
     }
 
     if mode != "daemon" {
-        println!("nro-swarm v1.0.0 (MOD X · H TEAM — Auto Nhập Code IOCP Engine)");
+        println!("nro-swarm v1.1.0 (MOD X · H TEAM — Auto Nhập Code IOCP Engine)");
         println!("  --daemon --assets <res_dir>");
         return;
     }

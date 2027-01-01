@@ -125,8 +125,9 @@ func (d *SwarmDaemon) EnsureStarted(gameExePath string) (int, error) {
 	d.resDir = res
 
 	readyCh := make(chan struct{}, 1)
-	go d.readLoop(stdout, readyCh)
-	go func(c *exec.Cmd, myPID int) {
+	go func(c *exec.Cmd, out io.ReadCloser, myPID int) {
+		// Đọc cạn StdoutPipe trước khi gọi cmd.Wait() trong cùng 1 goroutine (chống rơi sự kiện stopped cuối).
+		d.readLoop(out, readyCh)
 		waitErr := c.Wait()
 		d.mu.Lock()
 		wasMine := d.pid == myPID && d.running
@@ -143,7 +144,7 @@ func (d *SwarmDaemon) EnsureStarted(gameExePath string) (int, error) {
 			}
 			d.onCrash(reason)
 		}
-	}(cmd, d.pid)
+	}(cmd, stdout, d.pid)
 
 	select {
 	case <-readyCh:

@@ -448,6 +448,7 @@ public class Session_ME2 : ISession
 		}
 		catch (Exception)
 		{
+			ModKit.FreshDnsResolver.Invalidate(host);
 			FailNetwork(generation, 2);
 		}
 		finally
@@ -461,7 +462,7 @@ public class Session_ME2 : ISession
 		TcpClient socket; int generation;
 		lock (networkGate) { socket = PrepareConnect(); generation = recieveMsg.Generation; }
 		try { ConnectSocket(socket, host, port, generation); }
-		catch { FailNetwork(generation, 2); throw; }
+		catch { ModKit.FreshDnsResolver.Invalidate(host); FailNetwork(generation, 2); throw; }
 	}
 
 	private static void ConnectSocket(TcpClient socket, string host, int port, int generation)

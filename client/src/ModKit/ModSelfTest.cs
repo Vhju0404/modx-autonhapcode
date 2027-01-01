@@ -48,9 +48,10 @@ namespace ModKit
             catch (IOException) { threwBad = true; }
             Check("ModProxy fail-closed khi sai dinh dang", threwBad);
 
-            // 4-5. ModProxy HTTP CONNECT & SOCKS5
+            // 4-5. ModProxy HTTP CONNECT & SOCKS5 + FreshDnsResolver & TCP KeepAlive
             TestHttpConnectMock();
             TestSocks5Mock();
+            TestFreshDnsAndKeepAlive();
 
             // 6. Rms per-account RAM isolation
             ModConfig.ManagedMode = true;
@@ -233,6 +234,50 @@ namespace ModKit
                 Check("ModProxy SOCKS5 auth + connect", ok);
             }
             finally { ln.Stop(); }
+        }
+
+        private static void TestFreshDnsAndKeepAlive()
+        {
+            bool fqdnOk = FreshDnsResolver.IsPublicFqdn("dragonsuper3.teamobi.com")
+                && !FreshDnsResolver.IsPublicFqdn("127.0.0.1")
+                && !FreshDnsResolver.IsPublicFqdn("localhost")
+                && !FreshDnsResolver.IsPublicFqdn("box.local");
+
+            byte[] q = FreshDnsResolver.BuildAQuery("dragonsuper3.teamobi.com", 0xABCD);
+            var resp = new byte[q.Length + 16];
+            Buffer.BlockCopy(q, 0, resp, 0, q.Length);
+            resp[2] = 0x81; resp[3] = 0x80; resp[6] = 0x00; resp[7] = 0x01;
+            int o = q.Length;
+            resp[o++] = 0xC0; resp[o++] = 0x0C;
+            resp[o++] = 0x00; resp[o++] = 0x01; resp[o++] = 0x00; resp[o++] = 0x01;
+            resp[o++] = 0x00; resp[o++] = 0x00; resp[o++] = 0x01; resp[o++] = 0x2C; // 300s
+            resp[o++] = 0x00; resp[o++] = 0x04;
+            resp[o++] = 125; resp[o++] = 212; resp[o++] = 212; resp[o++] = 1;
+            var parsed = FreshDnsResolver.ParseAResponse(resp, resp.Length, 0xABCD, out uint minTtl);
+            bool wireOk = parsed.Count == 1 && parsed[0].ToString() == "125.212.212.1" && minTtl == 300
+                && FreshDnsResolver.ParseAResponse(resp, resp.Length, 0x1111, out _).Count == 0;
+
+            string testHost = "unit-invalidate.example.invalid";
+            FreshDnsResolver.CacheStoreForTest(testHost, new[] { IPAddress.Parse("10.20.30.40") }, 10);
+            bool cacheHit = FreshDnsResolver.ResolveTargetForProxy(testHost) == "10.20.30.40";
+            FreshDnsResolver.Invalidate(testHost);
+
+            bool kaOk = false;
+            var ln = new TcpListener(IPAddress.Loopback, 0);
+            ln.Start();
+            try
+            {
+                int port = ((IPEndPoint)ln.LocalEndpoint).Port;
+                var accept = new Thread(() => { try { using var s = ln.AcceptTcpClient(); Thread.Sleep(100); } catch { } }) { IsBackground = true };
+                accept.Start();
+                using var c = new TcpClient();
+                c.Connect(IPAddress.Loopback, port);
+                kaOk = FreshDnsResolver.ApplyTcpKeepAlive(c);
+                accept.Join(500);
+            }
+            finally { ln.Stop(); }
+
+            Check("FreshDnsResolver UDP wire + cache/invalidate + TCP KeepAlive", fqdnOk && wireOk && cacheHit && kaOk);
         }
 
         private static void TestIpcRoundtrip()

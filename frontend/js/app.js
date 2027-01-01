@@ -309,6 +309,8 @@
       auto_arrange_windows: document.getElementById("setAutoArrange").checked,
       black_screen: document.getElementById("setBlackScreen").checked,
       headless: document.getElementById("setHeadlessDefault").checked,
+      drop_item_enabled: document.getElementById("setDropItemEnabled") ? document.getElementById("setDropItemEnabled").checked : false,
+      drop_item_ids: document.getElementById("setDropItemIds") ? document.getElementById("setDropItemIds").value.trim() : "",
       captcha_auto_solve: document.getElementById("setCaptchaAuto").checked,
       captcha_api_key: document.getElementById("setCaptchaKey").value.trim(),
       captcha_url: document.getElementById("setCaptchaUrl").value.trim(),

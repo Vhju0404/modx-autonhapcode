@@ -18,8 +18,47 @@ namespace Mod.GiftCode
         public const string StatusInvalid = "invalid";
         public const string StatusBagFull = "bag_full";
         public const string StatusError = "error";
+        public const string StatusChecking = "checking";
         public const string StatusRetry = "retry";
         public const string StatusIgnore = "ignore";
+
+        /// <summary>Trích xuất số giây server yêu cầu chờ (vd "chờ khoảng 23 giây" -> 23, "1 phút" -> 60).</summary>
+        public static int ExtractWaitSeconds(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return 0;
+            int val = 0;
+            bool inNum = false;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (c >= '0' && c <= '9')
+                {
+                    inNum = true;
+                    val = val * 10 + (c - '0');
+                    if (val > 10000) break;
+                }
+                else if (inNum)
+                {
+                    break;
+                }
+            }
+            if (!inNum || val <= 0) return 0;
+            string f = FoldCompact(raw);
+            if (f.Contains("phut", StringComparison.Ordinal) && !f.Contains("giay", StringComparison.Ordinal))
+                val *= 60;
+            return System.Math.Clamp(val, 2, 120);
+        }
+
+        /// <summary>Tính thời gian nghỉ (ms) cho STATUS_RETRY khớp 1-1 với Rust compute_retry_backoff_ms.</summary>
+        public static long ComputeRetryBackoffMs(string rawMsg, int attempt)
+        {
+            int secs = ExtractWaitSeconds(rawMsg);
+            if (secs > 0) return System.Math.Clamp(secs + 2, 4, 95) * 1000L;
+            string f = FoldCompact(rawMsg);
+            if (f.Contains("quatai", StringComparison.Ordinal) || f.Contains("choitphut", StringComparison.Ordinal))
+                return System.Math.Clamp(10 + attempt * 5, 10, 35) * 1000L;
+            return System.Math.Clamp(6 + attempt * 4, 6, 26) * 1000L;
+        }
 
         /// <summary>Chuyển chuỗi về chữ thường, bỏ dấu tiếng Việt & bỏ khoảng trắng để khớp bền vững.</summary>
         public static string FoldCompact(string raw)
@@ -115,11 +154,28 @@ namespace Mod.GiftCode
                     || s.Contains("dayruong", StringComparison.Ordinal))
                     return StatusBagFull;
 
+                if (s.Contains("dangkiemtracode", StringComparison.Ordinal)
+                    || s.Contains("quaseduocguikhi", StringComparison.Ordinal)
+                    || (s.Contains("kiemtracode", StringComparison.Ordinal)
+                        && (s.Contains("vuilongcho", StringComparison.Ordinal)
+                            || s.Contains("khoang", StringComparison.Ordinal)
+                            || s.Contains("giay", StringComparison.Ordinal))))
+                    return StatusChecking;
+
                 if (s.Contains("hethongdangquatai", StringComparison.Ordinal)
                     || s.Contains("quatai", StringComparison.Ordinal)
                     || s.Contains("vuilongthulai", StringComparison.Ordinal)
                     || s.Contains("thaotacquanhanh", StringComparison.Ordinal)
-                    || s.Contains("choitphut", StringComparison.Ordinal))
+                    || s.Contains("quanhanh", StringComparison.Ordinal)
+                    || s.Contains("choitphut", StringComparison.Ordinal)
+                    || s.Contains("chomotlat", StringComparison.Ordinal)
+                    || s.Contains("chomotchut", StringComparison.Ordinal)
+                    || s.Contains("vuilongcho", StringComparison.Ordinal)
+                    || s.Contains("vuilongdoi", StringComparison.Ordinal)
+                    || s.Contains("thulaichut", StringComparison.Ordinal)
+                    || s.Contains("thulasau", StringComparison.Ordinal)
+                    || s.Contains("dangxuly", StringComparison.Ordinal)
+                    || s.Contains("tutu", StringComparison.Ordinal))
                     return StatusRetry;
 
                 if (s.Contains("daduocsudung", StringComparison.Ordinal)
@@ -144,6 +200,10 @@ namespace Mod.GiftCode
                     || s.Contains("khongdanhcho", StringComparison.Ordinal)
                     || s.Contains("candanhhieu", StringComparison.Ordinal)
                     || s.Contains("fancung", StringComparison.Ordinal)
+                    || s.Contains("napitnhat", StringComparison.Ordinal)
+                    || s.Contains("cannap", StringComparison.Ordinal)
+                    || s.Contains("chuadunap", StringComparison.Ordinal)
+                    || s.Contains("yeucaunap", StringComparison.Ordinal)
                     || s.Contains("cankichhoat", StringComparison.Ordinal)
                     || s.Contains("chuakichhoat", StringComparison.Ordinal)
                     || s.Contains("khongdudieukien", StringComparison.Ordinal)
@@ -154,6 +214,8 @@ namespace Mod.GiftCode
                     || s.Contains("khongthuocmaychu", StringComparison.Ordinal)
                     || s.Contains("khongthesudung", StringComparison.Ordinal)
                     || s.Contains("hetluot", StringComparison.Ordinal)
+                    || s.Contains("hetsoluong", StringComparison.Ordinal)
+                    || s.Contains("hetquatang", StringComparison.Ordinal)
                     || s.Contains("chuamo", StringComparison.Ordinal)
                     || s.Contains("quahan", StringComparison.Ordinal)
                     || s.Contains("sai", StringComparison.Ordinal) && s.Contains("ma", StringComparison.Ordinal))
